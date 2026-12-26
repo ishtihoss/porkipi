@@ -101,7 +101,7 @@ If you are connecting via an SSH local port forward (`ssh -N -L 8432:127.0.0.1:8
 git clone https://github.com/ishtihoss/porkipi.git
 cd porkipi
 npm ci --ignore-scripts
-npm run build:offline
+npm run build
 node scripts/install-porkipi-release.mjs
 ```
 

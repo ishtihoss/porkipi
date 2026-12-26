@@ -31,8 +31,8 @@ PorkiPi is an open-source fork of [`earendil-works/pi`](https://github.com/earen
 # Install dependencies (no lifecycle scripts required)
 npm ci --ignore-scripts
 
-# Build all workspace packages offline
-npm run build:offline
+# Build all workspace packages (hydrates model catalog data on first build)
+npm run build
 
 # Run PorkiPi & compaction tests
 cd packages/coding-agent

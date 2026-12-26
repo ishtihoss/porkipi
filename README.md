@@ -103,7 +103,7 @@ Requires **Node.js ≥ 22.19**. PorkiPi installs as a separate `porkipi` command
 git clone https://github.com/ishtihoss/porkipi.git
 cd porkipi
 npm ci --ignore-scripts
-npm run build:offline
+npm run build
 node scripts/install-porkipi-release.mjs
 ```
 

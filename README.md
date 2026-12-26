@@ -128,7 +128,7 @@ porkipi
 |---|---|
 | `/explain` (`/xray`, `/learn`) | Open the 9-tab interactive LLM X-Ray (`1:Worklog`, `2:Turn`, `3:KV`, `4:Speed`, `5:DFlash`, `6:Think`, `7:Context`, `8:Compact`, `9:Math`). |
 | `/worklog [all\|recent\|daily\|export]` | Jump straight to the timestamped worklog (`s` toggles Session / Recent / Daily rollups, `e` exports Markdown). |
-| `/system` (`/sysprompt`) | Inspect the live system prompt, token count, % of context window, and active tools (`t` toggles tools). |
+| `/system [edit\|append\|set\|save\|reset]` (`/sysprompt`) | View, edit (`e`), append custom instructions (`a`), persist as default (`s`), or reset (`r`) the active system prompt, with token footprint and bound tools (`t`). |
 | `/compact [instructions]` | Manually compact context with a live multi-stage progress bar and automatic resume. |
 | `/prune` | Visualize per-turn token weight bars and cleanly branch/rewind before bloated tool outputs. |
 | `/model` / `/effort` | Interactive selectors for model and reasoning effort (`off`, `minimal`, `low`, `medium`, `high`, `xhigh`). |

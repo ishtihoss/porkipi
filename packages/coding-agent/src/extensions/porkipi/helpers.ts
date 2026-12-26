@@ -7,7 +7,7 @@ import type { ThinkingLevel } from "@earendil-works/pi-agent-core";
 
 export type WatchdogMode = "warn" | "auto" | "off";
 
-export const PORKIPI_VERSION = "0.1.1";
+export const PORKIPI_VERSION = "0.1.2";
 export const PORKIPI_GITHUB_RELEASES_API = "https://api.github.com/repos/ishtihoss/porkipi/releases/latest";
 
 /**
@@ -966,6 +966,44 @@ export function detectModelProfile(
 export interface SystemPromptDisplayLine {
 	text: string;
 	kind: "heading" | "bullet" | "code" | "blank" | "text";
+}
+
+export type SystemPromptOverrideMode = "replace" | "append";
+
+export interface SystemPromptOverride {
+	mode: SystemPromptOverrideMode;
+	text: string;
+}
+
+export const SYSTEM_PROMPT_APPEND_HEADER = "## Custom Instructions (PorkiPi /system)";
+
+export function normalizeSystemPromptOverride(raw: unknown): SystemPromptOverride | undefined {
+	if (!raw || typeof raw !== "object") return undefined;
+	const obj = raw as Record<string, unknown>;
+	const mode = obj.mode === "replace" || obj.mode === "append" ? obj.mode : undefined;
+	const text = typeof obj.text === "string" ? obj.text.replace(/\r\n?/g, "\n") : undefined;
+	if (!mode || text === undefined || text.trim().length === 0) return undefined;
+	return { mode, text };
+}
+
+/** Remove any previously appended PorkiPi `/system` custom-instructions block so re-applying is idempotent. */
+export function stripAppendedSystemInstructions(prompt: string): string {
+	const marker = `\n\n${SYSTEM_PROMPT_APPEND_HEADER}\n\n`;
+	const idx = prompt.indexOf(marker);
+	return idx >= 0 ? prompt.slice(0, idx) : prompt;
+}
+
+/**
+ * Apply an optional `/system` override (`replace` or `append`) onto a clean base system prompt.
+ * Returns `basePrompt` verbatim when no override is active so KV cache prefixes stay byte-identical.
+ */
+export function applySystemPromptOverride(basePrompt: string, override?: SystemPromptOverride): string {
+	if (!override || !override.text.trim()) return basePrompt;
+	if (override.mode === "replace") return override.text;
+	const cleanBase = stripAppendedSystemInstructions(basePrompt).trimEnd();
+	const trimmedAppend = override.text.trim();
+	if (!cleanBase) return trimmedAppend;
+	return `${cleanBase}\n\n${SYSTEM_PROMPT_APPEND_HEADER}\n\n${trimmedAppend}`;
 }
 
 /**

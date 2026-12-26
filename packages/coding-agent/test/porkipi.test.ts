@@ -8,6 +8,7 @@ import { KEYBINDINGS, KeybindingsManager } from "../src/core/keybindings.ts";
 import { BUILTIN_SLASH_COMMANDS } from "../src/core/slash-commands.ts";
 import {
 	appendWorklogEntry,
+	applySystemPromptOverride,
 	buildExplainTabContent,
 	buildLearningMicroInsight,
 	computeBpeStats,
@@ -28,6 +29,7 @@ import {
 	inspectBashCommandMeta,
 	isNewerSemver,
 	normalizePorkiPiConfig,
+	normalizeSystemPromptOverride,
 	PORKIPI_VERSION,
 	parseProviderTimings,
 	parsePsDescendants,
@@ -36,10 +38,12 @@ import {
 	renderPulseBar,
 	resolveExplainTabId,
 	resolveModelArchSpec,
+	SYSTEM_PROMPT_APPEND_HEADER,
 	shouldTriggerAutoCompact,
 	shouldTrimTool,
 	solveSpeculativeAlpha,
 	stripAnsiSequences,
+	stripAppendedSystemInstructions,
 	trimToolResultText,
 	type WorklogEntry,
 	wrapWorklogText,
@@ -835,5 +839,28 @@ describe("PorkiPi PGX / Muse extension helpers", () => {
 		expect(turnHud.lines.join("\n")).toContain("Session Totals");
 		expect(turnHud.lines.join("\n")).toContain("auto-compact 50%");
 		expect(turnHud.lines.join("\n")).toContain("watchdog warn");
+
+		// /system prompt override helpers (replace, idempotent append, normalize, strip)
+		const basePrompt = "You are a helpful coding assistant.";
+		expect(applySystemPromptOverride(basePrompt, undefined)).toBe(basePrompt);
+		expect(applySystemPromptOverride(basePrompt, { mode: "replace", text: "Custom full prompt" })).toBe(
+			"Custom full prompt",
+		);
+		const appended = applySystemPromptOverride(basePrompt, { mode: "append", text: "Always write concise diffs." });
+		expect(appended).toContain(basePrompt);
+		expect(appended).toContain(SYSTEM_PROMPT_APPEND_HEADER);
+		expect(appended).toContain("Always write concise diffs.");
+		// Re-applying append over an already-appended prompt must be strictly idempotent (never double-append!)
+		const reAppended = applySystemPromptOverride(appended, { mode: "append", text: "Updated custom rule." });
+		expect(reAppended.split(SYSTEM_PROMPT_APPEND_HEADER).length).toBe(2);
+		expect(reAppended).toContain("Updated custom rule.");
+		expect(reAppended).not.toContain("Always write concise diffs.");
+		expect(stripAppendedSystemInstructions(appended)).toBe(basePrompt);
+		expect(normalizeSystemPromptOverride({ mode: "append", text: "  " })).toBeUndefined();
+		expect(normalizeSystemPromptOverride({ mode: "invalid", text: "hi" })).toBeUndefined();
+		expect(normalizeSystemPromptOverride({ mode: "replace", text: "hello\r\nworld" })).toEqual({
+			mode: "replace",
+			text: "hello\nworld",
+		});
 	});
 });

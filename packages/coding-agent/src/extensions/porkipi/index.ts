@@ -9,10 +9,10 @@
  */
 
 import { execFile } from "node:child_process";
-import { existsSync, readFileSync, realpathSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { readdir, realpath, stat } from "node:fs/promises";
 import { homedir } from "node:os";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import type { ThinkingLevel } from "@earendil-works/pi-agent-core";
 import {
 	type AutocompleteItem,
@@ -27,6 +27,7 @@ import type { ExtensionAPI, ExtensionCommandContext, ExtensionContext } from "..
 import { formatCwdForFooter, formatTokens } from "../../modes/interactive/components/footer.ts";
 import {
 	appendWorklogEntry,
+	applySystemPromptOverride,
 	buildExplainTabContent,
 	buildLearningMicroInsight,
 	type CompactionExplainInfo,
@@ -55,6 +56,7 @@ import {
 	inspectBashCommandMeta,
 	isNewerSemver,
 	normalizePorkiPiConfig,
+	normalizeSystemPromptOverride,
 	PORKIPI_GITHUB_RELEASES_API,
 	PORKIPI_VERSION,
 	type PorkiPiConfig,
@@ -66,10 +68,12 @@ import {
 	renderPulseBar,
 	resolveExplainTabId,
 	resolveModelArchSpec,
+	type SystemPromptOverride,
 	shouldTriggerAutoCompact,
 	shouldTrimTool,
 	solveSpeculativeAlpha,
 	stripAnsiSequences,
+	stripAppendedSystemInstructions,
 	type TopLogprobEntry,
 	type TurnMetrics,
 	trimToolResultText,
@@ -145,6 +149,40 @@ function savePorkiPiConfig(config: PorkiPiConfig): void {
 		writeFileSync(getPorkiPiConfigPath(), `${JSON.stringify(config, null, 2)}\n`, "utf-8");
 	} catch {
 		// Ignore non-fatal config write errors
+	}
+}
+
+function getPorkiPiSystemPromptPath(): string {
+	return join(getAgentDir(), "porkipi-system-prompt.json");
+}
+
+function loadSavedSystemPromptOverride(): SystemPromptOverride | undefined {
+	try {
+		const path = getPorkiPiSystemPromptPath();
+		if (!existsSync(path)) return undefined;
+		const parsed = JSON.parse(readFileSync(path, "utf-8")) as unknown;
+		return normalizeSystemPromptOverride(parsed);
+	} catch {
+		return undefined;
+	}
+}
+
+function saveSystemPromptOverride(override: SystemPromptOverride): boolean {
+	try {
+		const path = getPorkiPiSystemPromptPath();
+		mkdirSync(dirname(path), { recursive: true, mode: 0o700 });
+		writeFileSync(path, `${JSON.stringify(override, null, 2)}\n`, { encoding: "utf-8", mode: 0o600 });
+		return true;
+	} catch {
+		return false;
+	}
+}
+
+function clearSavedSystemPromptOverride(): void {
+	try {
+		rmSync(getPorkiPiSystemPromptPath(), { force: true });
+	} catch {
+		// Ignore non-fatal cleanup errors
 	}
 }
 
@@ -240,6 +278,9 @@ export default function porkipiExtension(pi: ExtensionAPI) {
 	let remoteUpdateTag: string | undefined;
 	let githubUpdateChecked = false;
 	let loggedUpdateNotice = false;
+	let baseSystemPromptSnapshot: string | undefined;
+	let systemPromptOverride: SystemPromptOverride | undefined = loadSavedSystemPromptOverride();
+	let systemPromptPersisted = systemPromptOverride !== undefined;
 	let currentBinaryRealpath: string | undefined;
 	try {
 		if (process.argv[1] && existsSync(process.argv[1])) {
@@ -1439,11 +1480,29 @@ export default function porkipiExtension(pi: ExtensionAPI) {
 			recordWorklog("SESSION", `Started ephemeral session on ${modelLabel} (effort=${pi.getThinkingLevel()})`);
 		}
 		installPorkiFooter(ctx);
+		systemPromptOverride = loadSavedSystemPromptOverride();
+		systemPromptPersisted = systemPromptOverride !== undefined;
+		baseSystemPromptSnapshot = stripAppendedSystemInstructions(ctx.getSystemPrompt() ?? "");
+		if (systemPromptOverride) {
+			recordWorklog(
+				"SESSION",
+				`Loaded saved custom system prompt (${systemPromptOverride.mode}, ~${formatTokens(estimateTextTokens(applySystemPromptOverride(baseSystemPromptSnapshot, systemPromptOverride)))} tok)`,
+			);
+		}
 		if (ctx.hasUI) {
 			ctx.ui.setHiddenThinkingLabel("Reasoning hidden (Ctrl+T to expand)");
 			showStartupToast(ctx);
 		}
 		startUpdateWatch(ctx);
+	});
+
+	pi.on("before_agent_start", (event) => {
+		// Capture clean built-in system prompt on each turn so /system view/edit/reset stays exact
+		baseSystemPromptSnapshot = event.systemPrompt;
+		if (!systemPromptOverride) return undefined;
+		return {
+			systemPrompt: applySystemPromptOverride(event.systemPrompt, systemPromptOverride),
+		};
 	});
 
 	pi.on("model_select", (_event, ctx) => {
@@ -3045,159 +3104,387 @@ export default function porkipiExtension(pi: ExtensionAPI) {
 		handler: (args, ctx) => openExplainOverlay(args, ctx, { defaultTab: "worklog" }),
 	});
 
-	const openSystemPromptOverlay = async (_args: string, ctx: ExtensionCommandContext) => {
+	const getCleanBaseSystemPrompt = (ctx: ExtensionContext): string =>
+		baseSystemPromptSnapshot ?? stripAppendedSystemInstructions(ctx.getSystemPrompt() ?? "");
+
+	const getEffectiveSystemPrompt = (ctx: ExtensionContext): string =>
+		applySystemPromptOverride(getCleanBaseSystemPrompt(ctx), systemPromptOverride);
+
+	const getSystemPromptStatusLabel = (): string => {
+		if (!systemPromptOverride) return "DEFAULT";
+		const scopeTag = systemPromptPersisted ? "SAVED" : "SESSION";
+		return systemPromptOverride.mode === "append" ? `CUSTOM · APPEND · ${scopeTag}` : `CUSTOM · ${scopeTag}`;
+	};
+
+	const commitSystemPromptOverride = (
+		ctx: ExtensionCommandContext,
+		next: SystemPromptOverride | undefined,
+		opts?: { persist?: boolean; notify?: boolean },
+	): string => {
+		const base = getCleanBaseSystemPrompt(ctx);
+		const normalized = next ? normalizeSystemPromptOverride(next) : undefined;
+		if (!normalized || (normalized.mode === "replace" && normalized.text === base)) {
+			systemPromptOverride = undefined;
+			systemPromptPersisted = false;
+			clearSavedSystemPromptOverride();
+			const msg = "Restored built-in default system prompt — next turn re-prefills once, then KV cache hits resume.";
+			recordWorklog("SESSION", `[SYSTEM] ${msg}`);
+			if (opts?.notify !== false) ctx.ui.notify(msg, "info");
+			return msg;
+		}
+		systemPromptOverride = normalized;
+		const shouldPersist = opts?.persist ?? systemPromptPersisted;
+		if (shouldPersist) {
+			systemPromptPersisted = saveSystemPromptOverride(normalized);
+		} else {
+			systemPromptPersisted = false;
+		}
+		const effective = applySystemPromptOverride(base, normalized);
+		const tok = formatTokens(estimateTextTokens(effective));
+		const scope = systemPromptPersisted ? "saved default" : "this session";
+		const msg = `System prompt updated (${normalized.mode} · ${scope} · ~${tok} tok) — next turn re-prefills once, then KV cache hits resume.`;
+		recordWorklog("SESSION", `[SYSTEM] ${msg}`);
+		if (opts?.notify !== false) ctx.ui.notify(msg, "info");
+		return msg;
+	};
+
+	const editFullSystemPrompt = async (ctx: ExtensionCommandContext): Promise<string | undefined> => {
+		if (!ctx.hasUI) {
+			ctx.ui.notify(
+				"Use /system set <prompt>, /system append <text>, or /system reset in headless mode.",
+				"warning",
+			);
+			return undefined;
+		}
+		const current = getEffectiveSystemPrompt(ctx);
+		const edited = await ctx.ui.editor(
+			"Edit System Prompt (Enter applies · Shift+Enter newline · Ctrl+G external editor · Esc cancels)",
+			current,
+		);
+		if (edited === undefined) return undefined;
+		if (!edited.trim()) {
+			return commitSystemPromptOverride(ctx, undefined);
+		}
+		return commitSystemPromptOverride(ctx, { mode: "replace", text: edited });
+	};
+
+	const editAppendSystemPrompt = async (
+		ctx: ExtensionCommandContext,
+		inlineText?: string,
+	): Promise<string | undefined> => {
+		const existingAppend = systemPromptOverride?.mode === "append" ? systemPromptOverride.text : "";
+		if (inlineText !== undefined && inlineText.trim().length > 0) {
+			const combined = existingAppend ? `${existingAppend.trimEnd()}\n${inlineText.trim()}` : inlineText.trim();
+			return commitSystemPromptOverride(ctx, { mode: "append", text: combined });
+		}
+		if (!ctx.hasUI) {
+			ctx.ui.notify("Usage: /system append <instructions>", "warning");
+			return undefined;
+		}
+		const edited = await ctx.ui.editor(
+			"Custom System Instructions (appended to built-in prompt · Enter applies · Ctrl+G external editor · Esc cancels)",
+			existingAppend,
+		);
+		if (edited === undefined) return undefined;
+		if (!edited.trim()) {
+			return commitSystemPromptOverride(ctx, undefined);
+		}
+		return commitSystemPromptOverride(ctx, { mode: "append", text: edited });
+	};
+
+	const systemCompletions = (prefix: string): AutocompleteItem[] | null => {
+		const candidates: AutocompleteItem[] = [
+			{ value: "edit", label: "edit", description: "Open multi-line editor to edit the full system prompt" },
+			{
+				value: "append",
+				label: "append",
+				description: "Append or edit custom instructions on top of built-in prompt",
+			},
+			{ value: "set", label: "set", description: "Replace the full system prompt inline (/system set <prompt>)" },
+			{
+				value: "save",
+				label: "save",
+				description: "Persist current custom system prompt as default across sessions",
+			},
+			{ value: "reset", label: "reset", description: "Restore the built-in default system prompt" },
+		];
+		const q = prefix.trim().toLowerCase();
+		const filtered = q ? candidates.filter((c) => c.value.includes(q)) : candidates;
+		return filtered.length > 0 ? filtered : null;
+	};
+
+	const openSystemPromptOverlay = async (args: string, ctx: ExtensionCommandContext) => {
 		activeCtx = ctx;
-		const sysPrompt = ctx.getSystemPrompt() ?? "";
-		const charCount = sysPrompt.length;
-		const lineCount = sysPrompt ? sysPrompt.replace(/\r\n?/g, "\n").split("\n").length : 0;
-		const estTokens = sysPrompt ? estimateTextTokens(sysPrompt) : 0;
-		const ctxWindow = ctx.getContextUsage()?.contextWindow ?? ctx.model?.contextWindow ?? 0;
-		const ctxSharePct = ctxWindow > 0 ? (estTokens / ctxWindow) * 100 : undefined;
-		const activeTools = pi.getActiveTools();
-		const profile = detectModelProfile(ctx.model, {
-			targetWeightBytes: telemetry.lastTurn?.targetWeightBytes,
-			dflashWeightBytes: telemetry.lastTurn?.dflashWeightBytes,
-			kvCacheFormat: telemetry.lastTurn?.kvCacheFormat,
-		});
-		const modelLabel = ctx.model ? `${ctx.model.provider}/${ctx.model.id}` : "no-model";
+		const trimmedArgs = args.trim();
+		const spaceIdx = trimmedArgs.search(/\s/);
+		const sub = (spaceIdx === -1 ? trimmedArgs : trimmedArgs.slice(0, spaceIdx)).toLowerCase();
+		const rest = spaceIdx === -1 ? "" : trimmedArgs.slice(spaceIdx).trim();
+
+		if (sub === "edit") {
+			await editFullSystemPrompt(ctx);
+			return;
+		}
+		if (sub === "append") {
+			await editAppendSystemPrompt(ctx, rest || undefined);
+			return;
+		}
+		if (sub === "set") {
+			if (!rest) {
+				ctx.ui.notify("Usage: /system set <full system prompt>", "warning");
+				return;
+			}
+			commitSystemPromptOverride(ctx, { mode: "replace", text: rest });
+			return;
+		}
+		if (sub === "reset") {
+			commitSystemPromptOverride(ctx, undefined);
+			return;
+		}
+		if (sub === "save") {
+			if (!systemPromptOverride) {
+				ctx.ui.notify("Using default system prompt — run /system edit or /system append first.", "info");
+				return;
+			}
+			const saved = saveSystemPromptOverride(systemPromptOverride);
+			systemPromptPersisted = saved;
+			ctx.ui.notify(
+				saved
+					? `Saved custom system prompt to ${getPorkiPiSystemPromptPath()} (loads automatically in future sessions).`
+					: "Failed to save custom system prompt to disk.",
+				saved ? "info" : "warning",
+			);
+			return;
+		}
 
 		if (!ctx.hasUI) {
-			const header = `SYSTEM PROMPT // ${modelLabel} (${profile.tier}) · ~${formatTokens(estTokens)} tok (${charCount.toLocaleString()} chars, ${lineCount} lines) · ${activeTools.length} active tools`;
+			const sysPrompt = getEffectiveSystemPrompt(ctx);
+			const charCount = sysPrompt.length;
+			const lineCount = sysPrompt ? sysPrompt.replace(/\r\n?/g, "\n").split("\n").length : 0;
+			const estTokens = sysPrompt ? estimateTextTokens(sysPrompt) : 0;
+			const activeTools = pi.getActiveTools();
+			const profile = detectModelProfile(ctx.model, {
+				targetWeightBytes: telemetry.lastTurn?.targetWeightBytes,
+				dflashWeightBytes: telemetry.lastTurn?.dflashWeightBytes,
+				kvCacheFormat: telemetry.lastTurn?.kvCacheFormat,
+			});
+			const modelLabel = ctx.model ? `${ctx.model.provider}/${ctx.model.id}` : "no-model";
+			const header = `SYSTEM PROMPT [${getSystemPromptStatusLabel()}] // ${modelLabel} (${profile.tier}) · ~${formatTokens(estTokens)} tok (${charCount.toLocaleString()} chars, ${lineCount} lines) · ${activeTools.length} active tools`;
 			ctx.ui.notify(`${header}\n\n${sysPrompt || "(System prompt is empty)"}`, "info");
 			return;
 		}
 
-		await ctx.ui.custom<void>((tui, thm, _kb, done) => {
-			let scrollTop = 0;
-			let lastMaxScroll = 0;
-			let showTools = false;
-			const getViewportRows = () => Math.max(8, Math.min(24, (tui.terminal.rows || 32) - 10));
+		let statusBanner: string | undefined;
+		let scrollTop = 0;
+		let showTools = false;
 
-			const comp: Component & { handleInput(data: string): void } = {
-				handleInput(data: string) {
-					const pageRows = getViewportRows();
-					if (
-						matchesKey(data, "escape") ||
-						matchesKey(data, "ctrl+c") ||
-						matchesKey(data, "enter") ||
-						data === "q" ||
-						data === "Q"
-					) {
-						done(undefined);
-						return;
-					}
-					if (matchesKey(data, "up") || data === "k") {
-						scrollTop = Math.max(0, scrollTop - 1);
-						tui.requestRender();
-						return;
-					}
-					if (matchesKey(data, "down") || data === "j") {
-						scrollTop = Math.min(lastMaxScroll, scrollTop + 1);
-						tui.requestRender();
-						return;
-					}
-					if (matchesKey(data, "pageUp") || data === "u") {
-						scrollTop = Math.max(0, scrollTop - pageRows);
-						tui.requestRender();
-						return;
-					}
-					if (matchesKey(data, "pageDown") || data === "d") {
-						scrollTop = Math.min(lastMaxScroll, scrollTop + pageRows);
-						tui.requestRender();
-						return;
-					}
-					if (data === "g" || matchesKey(data, "home")) {
-						scrollTop = 0;
-						tui.requestRender();
-						return;
-					}
-					if (data === "G" || matchesKey(data, "end")) {
-						scrollTop = lastMaxScroll;
-						tui.requestRender();
-						return;
-					}
-					if (data === "t" || data === "T") {
-						showTools = !showTools;
-						tui.requestRender();
-						return;
-					}
-				},
-				render(width: number): string[] {
-					const innerWidth = Math.max(24, width - 4);
-					const wrapped = formatSystemPromptLines(sysPrompt, innerWidth);
-					const viewportRows = getViewportRows() - (showTools ? 2 : 0);
-					const safeViewport = Math.max(5, viewportRows);
-					const maxScroll = Math.max(0, wrapped.length - safeViewport);
-					lastMaxScroll = maxScroll;
-					scrollTop = Math.max(0, Math.min(scrollTop, maxScroll));
+		type SystemOverlayAction = "close" | "edit" | "append";
 
-					const visible = wrapped.slice(scrollTop, scrollTop + safeViewport);
-					const fromRow = wrapped.length === 0 ? 0 : scrollTop + 1;
-					const toRow = Math.min(wrapped.length, scrollTop + visible.length);
+		while (true) {
+			const action = await ctx.ui.custom<SystemOverlayAction>((tui, thm, _kb, done) => {
+				let lastMaxScroll = 0;
+				const getViewportRows = () => Math.max(8, Math.min(24, (tui.terminal.rows || 32) - 10));
 
-					const pctNote = ctxSharePct !== undefined ? ` · ${ctxSharePct.toFixed(1)}% ctx` : "";
-					const headerPlain = `┌─ PORKIPI SYSTEM PROMPT // ~${formatTokens(estTokens)} tok (${charCount.toLocaleString()}c${pctNote}) [${fromRow}-${toRow}/${wrapped.length}] `;
-					const dashFill = Math.max(1, width - visibleWidth(headerPlain) - 1);
-					const topRule = thm.fg("borderAccent", `${headerPlain}${"─".repeat(dashFill)}┐`);
-
-					const tierTone =
-						profile.tier === "optimized" ? "accent" : profile.tier === "supported" ? "mdLink" : "muted";
-					const metaLine =
-						thm.fg("muted", "Model: ") +
-						thm.fg("text", modelLabel) +
-						thm.fg("borderMuted", " (") +
-						thm.fg(tierTone, profile.tier) +
-						thm.fg("borderMuted", ") · ") +
-						thm.fg("dim", `${activeTools.length} tools · fixed prefix preserves 95-99% KV cache hits`);
-
-					const lines: string[] = [
-						truncateToWidth(topRule, width, "┐"),
-						`${thm.fg("border", "│")} ${truncateToWidth(metaLine, innerWidth + 2, "…")}`,
-					];
-
-					if (showTools) {
-						const toolsText = activeTools.length > 0 ? activeTools.join(", ") : "(none)";
-						lines.push(
-							`${thm.fg("border", "│")} ${truncateToWidth(thm.fg("mdLink", "Tools: ") + thm.fg("dim", toolsText), innerWidth + 2, "…")}`,
-						);
-					}
-
-					lines.push(thm.fg("borderMuted", `├${"─".repeat(Math.max(1, width - 2))}┤`));
-
-					for (const item of visible) {
-						if (item.kind === "blank") {
-							lines.push(thm.fg("border", "│"));
-							continue;
+				const comp: Component & { handleInput(data: string): void } = {
+					handleInput(data: string) {
+						const pageRows = getViewportRows();
+						if (
+							matchesKey(data, "escape") ||
+							matchesKey(data, "ctrl+c") ||
+							matchesKey(data, "enter") ||
+							data === "q" ||
+							data === "Q"
+						) {
+							done("close");
+							return;
 						}
-						const styled =
-							item.kind === "heading"
-								? thm.bold(thm.fg("mdLink", item.text))
-								: item.kind === "code"
-									? thm.fg("accent", item.text)
-									: item.kind === "bullet"
-										? thm.fg("text", item.text)
-										: thm.fg("muted", item.text);
-						lines.push(`${thm.fg("border", "│")} ${truncateToWidth(styled, innerWidth + 2, "…")}`);
-					}
+						if (data === "e" || data === "E") {
+							done("edit");
+							return;
+						}
+						if (data === "a" || data === "A") {
+							done("append");
+							return;
+						}
+						if (data === "s" || data === "S") {
+							if (!systemPromptOverride) {
+								statusBanner = "Already using built-in default — press e (edit) or a (append) first";
+							} else if (systemPromptPersisted) {
+								clearSavedSystemPromptOverride();
+								systemPromptPersisted = false;
+								statusBanner = "Switched to session-only override (removed saved default file)";
+							} else {
+								const ok = saveSystemPromptOverride(systemPromptOverride);
+								systemPromptPersisted = ok;
+								statusBanner = ok
+									? "Saved as default across future PorkiPi sessions (mode 0600)"
+									: "Could not save default system prompt file";
+							}
+							tui.requestRender();
+							return;
+						}
+						if (data === "r" || data === "R") {
+							if (!systemPromptOverride) {
+								statusBanner = "Already using built-in default system prompt";
+							} else {
+								statusBanner = commitSystemPromptOverride(ctx, undefined, { notify: false });
+								scrollTop = 0;
+							}
+							tui.requestRender();
+							return;
+						}
+						if (matchesKey(data, "up") || data === "k") {
+							scrollTop = Math.max(0, scrollTop - 1);
+							tui.requestRender();
+							return;
+						}
+						if (matchesKey(data, "down") || data === "j") {
+							scrollTop = Math.min(lastMaxScroll, scrollTop + 1);
+							tui.requestRender();
+							return;
+						}
+						if (matchesKey(data, "pageUp") || data === "u") {
+							scrollTop = Math.max(0, scrollTop - pageRows);
+							tui.requestRender();
+							return;
+						}
+						if (matchesKey(data, "pageDown") || data === "d") {
+							scrollTop = Math.min(lastMaxScroll, scrollTop + pageRows);
+							tui.requestRender();
+							return;
+						}
+						if (data === "g" || matchesKey(data, "home")) {
+							scrollTop = 0;
+							tui.requestRender();
+							return;
+						}
+						if (data === "G" || matchesKey(data, "end")) {
+							scrollTop = lastMaxScroll;
+							tui.requestRender();
+							return;
+						}
+						if (data === "t" || data === "T") {
+							showTools = !showTools;
+							tui.requestRender();
+							return;
+						}
+					},
+					render(width: number): string[] {
+						const sysPrompt = getEffectiveSystemPrompt(ctx);
+						const charCount = sysPrompt.length;
+						const estTokens = sysPrompt ? estimateTextTokens(sysPrompt) : 0;
+						const ctxWindow = ctx.getContextUsage()?.contextWindow ?? ctx.model?.contextWindow ?? 0;
+						const ctxSharePct = ctxWindow > 0 ? (estTokens / ctxWindow) * 100 : undefined;
+						const activeTools = pi.getActiveTools();
+						const profile = detectModelProfile(ctx.model, {
+							targetWeightBytes: telemetry.lastTurn?.targetWeightBytes,
+							dflashWeightBytes: telemetry.lastTurn?.dflashWeightBytes,
+							kvCacheFormat: telemetry.lastTurn?.kvCacheFormat,
+						});
+						const modelLabel = ctx.model ? `${ctx.model.provider}/${ctx.model.id}` : "no-model";
 
-					const footer =
-						thm.fg("border", "└─ ") +
-						thm.fg("dim", "↑/↓ scroll · PgUp/PgDn page · g/G top/bottom · t toggle tools · Esc/q close");
-					lines.push(truncateToWidth(footer, width, "…"));
-					return lines;
-				},
-				invalidate() {},
-			};
-			return comp;
-		});
+						const innerWidth = Math.max(24, width - 4);
+						const wrapped = formatSystemPromptLines(sysPrompt, innerWidth);
+						const extraRows = (showTools ? 1 : 0) + (statusBanner ? 1 : 0);
+						const safeViewport = Math.max(5, getViewportRows() - extraRows);
+						const maxScroll = Math.max(0, wrapped.length - safeViewport);
+						lastMaxScroll = maxScroll;
+						scrollTop = Math.max(0, Math.min(scrollTop, maxScroll));
+
+						const visible = wrapped.slice(scrollTop, scrollTop + safeViewport);
+						const fromRow = wrapped.length === 0 ? 0 : scrollTop + 1;
+						const toRow = Math.min(wrapped.length, scrollTop + visible.length);
+
+						const statusLabel = getSystemPromptStatusLabel();
+						const pctNote = ctxSharePct !== undefined ? ` · ${ctxSharePct.toFixed(1)}% ctx` : "";
+						const headerPlain = `┌─ PORKIPI SYSTEM PROMPT [${statusLabel}] // ~${formatTokens(estTokens)} tok (${charCount.toLocaleString()}c${pctNote}) [${fromRow}-${toRow}/${wrapped.length}] `;
+						const dashFill = Math.max(1, width - visibleWidth(headerPlain) - 1);
+						const topRule = thm.fg("borderAccent", `${headerPlain}${"─".repeat(dashFill)}┐`);
+
+						const tierTone =
+							profile.tier === "optimized" ? "accent" : profile.tier === "supported" ? "mdLink" : "muted";
+						const metaLine =
+							thm.fg("muted", "Model: ") +
+							thm.fg("text", modelLabel) +
+							thm.fg("borderMuted", " (") +
+							thm.fg(tierTone, profile.tier) +
+							thm.fg("borderMuted", ") · ") +
+							thm.fg("dim", `${activeTools.length} tools · fixed prefix preserves 95-99% KV cache hits`);
+
+						const lines: string[] = [
+							truncateToWidth(topRule, width, "┐"),
+							`${thm.fg("border", "│")} ${truncateToWidth(metaLine, innerWidth + 2, "…")}`,
+						];
+
+						if (showTools) {
+							const toolsText = activeTools.length > 0 ? activeTools.join(", ") : "(none)";
+							lines.push(
+								`${thm.fg("border", "│")} ${truncateToWidth(thm.fg("mdLink", "Tools: ") + thm.fg("dim", toolsText), innerWidth + 2, "…")}`,
+							);
+						}
+
+						lines.push(thm.fg("borderMuted", `├${"─".repeat(Math.max(1, width - 2))}┤`));
+
+						for (const item of visible) {
+							if (item.kind === "blank") {
+								lines.push(thm.fg("border", "│"));
+								continue;
+							}
+							const styled =
+								item.kind === "heading"
+									? thm.bold(thm.fg("mdLink", item.text))
+									: item.kind === "code"
+										? thm.fg("accent", item.text)
+										: item.kind === "bullet"
+											? thm.fg("text", item.text)
+											: thm.fg("muted", item.text);
+							lines.push(`${thm.fg("border", "│")} ${truncateToWidth(styled, innerWidth + 2, "…")}`);
+						}
+
+						if (statusBanner) {
+							lines.push(
+								`${thm.fg("border", "│")} ${truncateToWidth(thm.fg("accent", statusBanner), innerWidth + 2, "…")}`,
+							);
+						}
+
+						const saveHint = systemPromptPersisted ? "s unsave" : "s save default";
+						const footer =
+							thm.fg("border", "└─ ") +
+							thm.fg("dim", `e edit · a append · ${saveHint} · r reset · t tools · ↑/↓ scroll · Esc/q close`);
+						lines.push(truncateToWidth(footer, width, "…"));
+						return lines;
+					},
+					invalidate() {},
+				};
+				return comp;
+			});
+
+			if (action === "edit") {
+				const msg = await editFullSystemPrompt(ctx);
+				if (msg) {
+					statusBanner = msg;
+					scrollTop = 0;
+				}
+				continue;
+			}
+			if (action === "append") {
+				const msg = await editAppendSystemPrompt(ctx);
+				if (msg) {
+					statusBanner = msg;
+				}
+				continue;
+			}
+			break;
+		}
 	};
 
 	pi.registerCommand("system", {
-		description: "Inspect the active system prompt, token footprint, and bound tools",
+		description: "View, edit, append, save, or reset the active system prompt",
+		getArgumentCompletions: systemCompletions,
 		handler: (args, ctx) => openSystemPromptOverlay(args, ctx),
 	});
 	pi.registerCommand("sysprompt", {
-		description: "Alias for /system (inspect active system prompt)",
+		description: "Alias for /system (view or edit active system prompt)",
+		getArgumentCompletions: systemCompletions,
 		handler: (args, ctx) => openSystemPromptOverlay(args, ctx),
 	});
 

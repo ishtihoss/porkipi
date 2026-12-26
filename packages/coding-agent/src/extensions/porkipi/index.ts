@@ -1,0 +1,3212 @@
+/**
+ * Built-in PorkiPi HUD & Local PGX / Muse Power Extension.
+ *
+ * Adds PorkiCoder's Matrix cyberpunk telemetry footer, rolling 3-line live thinking
+ * ticker, reasoning-loop & stall watchdog, per-turn `@low/@med/@high/@xhigh` thinking
+ * effort shorthand, smart tool-result context hygiene with temp-file spill, and `/prune`
+ * context weight inspector — while keeping `~/.pi/agent/settings.json` and `clean-harness.ts`
+ * completely untouched.
+ */
+
+import { execFile } from "node:child_process";
+import { existsSync, readFileSync, writeFileSync } from "node:fs";
+import { readdir, stat } from "node:fs/promises";
+import { join } from "node:path";
+import type { ThinkingLevel } from "@earendil-works/pi-agent-core";
+import {
+	type AutocompleteItem,
+	type Component,
+	matchesKey,
+	Text,
+	truncateToWidth,
+	visibleWidth,
+} from "@earendil-works/pi-tui";
+import { getAgentDir } from "../../config.ts";
+import type { ExtensionAPI, ExtensionCommandContext, ExtensionContext } from "../../core/extensions/types.ts";
+import { formatCwdForFooter, formatTokens } from "../../modes/interactive/components/footer.ts";
+import {
+	appendWorklogEntry,
+	buildExplainTabContent,
+	buildLearningMicroInsight,
+	type CompactionExplainInfo,
+	type CompactionLivePhase,
+	computeBpeStats,
+	computeCompactionProgress,
+	computeKvMemoryStats,
+	computeRooflineStats,
+	computeTokenEntropyFromTopLogprobs,
+	DEFAULT_PORKIPI_CONFIG,
+	type DescendantProcessInfo,
+	type DetectedModelProfile,
+	detectModelProfile,
+	detectReasoningLoop,
+	EXPLAIN_TABS,
+	type ExplainTabId,
+	estimateTextTokens,
+	formatCompactCount,
+	formatDurationCompact,
+	formatLiveToolOutputLine,
+	formatMemBytes,
+	formatRollingThoughtLines,
+	formatSystemPromptLines,
+	formatTurnSummaryLine,
+	formatWorklogTime,
+	inspectBashCommandMeta,
+	normalizePorkiPiConfig,
+	type PorkiPiConfig,
+	type ProviderTimingsRaw,
+	parseProviderTimings,
+	parsePsDescendants,
+	parseThinkingPrefix,
+	renderContextBar,
+	renderPulseBar,
+	resolveExplainTabId,
+	resolveModelArchSpec,
+	shouldTriggerAutoCompact,
+	shouldTrimTool,
+	solveSpeculativeAlpha,
+	stripAnsiSequences,
+	type TopLogprobEntry,
+	type TurnMetrics,
+	trimToolResultText,
+	type WatchdogMode,
+	type WorklogEntry,
+	type WorklogKind,
+	wrapWorklogText,
+} from "./helpers.ts";
+import {
+	type DailyWorklogRollup,
+	formatBytesCompact,
+	formatWorklogDateTime,
+	toCompactTurnTelemetry,
+	WORKLOG_MAX_ARCHIVES,
+	WorklogStore,
+} from "./worklog-store.ts";
+
+type LivePhase = "idle" | "prefill" | "thinking" | "streaming" | "tool";
+
+interface TelemetryState {
+	phase: LivePhase;
+	requestStartedAt: number;
+	firstTokenAt: number | undefined;
+	thinkingStartedAt: number | undefined;
+	lastDeltaAt: number;
+	streamedChars: number;
+	thinkingChars: number;
+	visibleChars: number;
+	thinkingBuffer: string;
+	// Zero-allocation live logprobs entropy accumulators (when provider streams top_logprobs)
+	lpEntropySum: number;
+	lpTop1Sum: number;
+	lpCount: number;
+	lpHighConf: number;
+	lpUncertain: number;
+	activeToolName: string | undefined;
+	toolStartedAt: number | undefined;
+	// In-flight provider-reported timings captured from raw SSE chunks
+	pendingTimings: ProviderTimingsRaw | undefined;
+	// Completed turn stats
+	lastTtftMs: number | undefined;
+	lastDecodeTokPerSec: number | undefined;
+	lastKvHitRate: number | undefined;
+	lastOutputTokens: number | undefined;
+	lastKnownPrefillTokPerSec: number | undefined;
+	lastTurn: TurnMetrics | undefined;
+	completedTurnCount: number;
+	// Alerts
+	loopAlert: string | undefined;
+	stallAlert: string | undefined;
+	// Per-turn thinking override
+	restoreThinkingLevel: ThinkingLevel | undefined;
+	overrideThinkingLevel: ThinkingLevel | undefined;
+}
+
+function getPorkiPiConfigPath(): string {
+	return join(getAgentDir(), "porkipi.json");
+}
+
+function loadPorkiPiConfig(): PorkiPiConfig {
+	try {
+		const path = getPorkiPiConfigPath();
+		if (!existsSync(path)) return { ...DEFAULT_PORKIPI_CONFIG };
+		const parsed = JSON.parse(readFileSync(path, "utf-8")) as unknown;
+		return normalizePorkiPiConfig(parsed);
+	} catch {
+		return { ...DEFAULT_PORKIPI_CONFIG };
+	}
+}
+
+function savePorkiPiConfig(config: PorkiPiConfig): void {
+	try {
+		writeFileSync(getPorkiPiConfigPath(), `${JSON.stringify(config, null, 2)}\n`, "utf-8");
+	} catch {
+		// Ignore non-fatal config write errors
+	}
+}
+
+interface BranchWeightItem {
+	entryId: string;
+	parentId: string | null;
+	roleLabel: string;
+	preview: string;
+	tokens: number;
+	order: number;
+}
+
+function extractEntryText(entry: unknown): { roleLabel: string; text: string } | undefined {
+	if (!entry || typeof entry !== "object") return undefined;
+	const rec = entry as Record<string, unknown>;
+	if (rec.type !== "message" || !rec.message || typeof rec.message !== "object") return undefined;
+	const msg = rec.message as Record<string, unknown>;
+	const role = String(msg.role ?? "unknown");
+	let text = "";
+	if (typeof msg.content === "string") {
+		text = msg.content;
+	} else if (Array.isArray(msg.content)) {
+		const parts: string[] = [];
+		for (const block of msg.content) {
+			if (!block || typeof block !== "object") continue;
+			const b = block as Record<string, unknown>;
+			if (typeof b.text === "string") parts.push(b.text);
+			else if (typeof b.thinking === "string") parts.push(b.thinking);
+			else if (b.type === "toolCall")
+				parts.push(`${String(b.name ?? "tool")}(${JSON.stringify(b.arguments ?? {})})`);
+			else if (b.type === "image") parts.push("[image]");
+		}
+		text = parts.join("\n");
+	}
+	const roleLabel =
+		role === "toolResult" ? `tool:${String(msg.toolName ?? "result")}` : role === "assistant" ? "assistant" : role;
+	return { roleLabel, text };
+}
+
+const COMPACT_SPINNER_FRAMES = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"] as const;
+
+interface CompactionLiveState {
+	active: boolean;
+	reason: "manual" | "auto" | "threshold" | "overflow";
+	phase: CompactionLivePhase;
+	startedAt: number;
+	phaseStartedAt: number;
+	tokensBefore: number;
+	keepRecentTokens: number;
+	messagesCount: number;
+	passIndex: number;
+	totalPasses: number;
+	thinkingChars: number;
+	summaryChars: number;
+	currentSection: string | undefined;
+	maxSeenPercent: number;
+}
+
+interface ToolLiveState {
+	toolCallId: string;
+	toolName: string;
+	commandSummary: string;
+	targetDir: string | undefined;
+	timeoutSec: number | undefined;
+	bufferedByPipe: string | undefined;
+	startedAt: number;
+	lastOutputAt: number | undefined;
+	outputBytes: number;
+	outputLines: number;
+	tailLines: string[];
+	procInfo?: DescendantProcessInfo;
+	recentTouchedFile?: { name: string; mtimeMs: number };
+}
+
+export default function porkipiExtension(pi: ExtensionAPI) {
+	const config = loadPorkiPiConfig();
+	let activeCtx: ExtensionContext | undefined;
+	let tickTimer: ReturnType<typeof setInterval> | undefined;
+	let compactTickTimer: ReturnType<typeof setInterval> | undefined;
+	let requestRenderRef: (() => void) | undefined;
+	let compactWidgetRenderRef: (() => void) | undefined;
+	let toolWidgetRenderRef: (() => void) | undefined;
+	let lastLoopCheckChars = 0;
+	let thinkingWidgetMounted = false;
+	let alertWidgetMounted = false;
+	let compactWidgetMounted = false;
+	let toolWidgetMounted = false;
+	let toastWidgetMounted = false;
+	let toastTimer: ReturnType<typeof setTimeout> | undefined;
+	let toastProfile: DetectedModelProfile | undefined;
+	let toolSpinnerFrame = 0;
+	let toolProbeTimer: ReturnType<typeof setInterval> | undefined;
+	let toolProbeInFlight = false;
+	const activeTools = new Map<string, ToolLiveState>();
+	let internalThinkingChange = false;
+	let sawCompletedAssistantTurn = false;
+	let autoCompactInFlight = false;
+	let pendingMidTaskAutoCompact = false;
+	let lastPostCompactPercent: number | undefined;
+	let compactTriggerSource: "auto" | "manual" | undefined;
+	let lastCompaction: CompactionExplainInfo["lastCompaction"] | undefined;
+	let compactSpinnerFrame = 0;
+	const compactionLive: CompactionLiveState = {
+		active: false,
+		reason: "manual",
+		phase: "preparing",
+		startedAt: 0,
+		phaseStartedAt: 0,
+		tokensBefore: 0,
+		keepRecentTokens: 20_000,
+		messagesCount: 0,
+		passIndex: 1,
+		totalPasses: 1,
+		thinkingChars: 0,
+		summaryChars: 0,
+		currentSection: undefined,
+		maxSeenPercent: 0,
+	};
+	const worklog: WorklogEntry[] = [];
+	let worklogVersion = 0;
+	let currentSessionId = "";
+	let persistWorklogToDisk = false;
+	let worklogStoreRef: { dir: string; store: WorklogStore } | undefined;
+	let turnPhaseLoggedThink = false;
+	let turnPhaseLoggedStream = false;
+	let lastLoggedLiveSlotKey: string | undefined;
+
+	const getWorklogStore = (): WorklogStore => {
+		const dir = join(getAgentDir(), "porkipi-worklog");
+		if (!worklogStoreRef || worklogStoreRef.dir !== dir) {
+			worklogStoreRef = { dir, store: new WorklogStore({ dir }) };
+		}
+		return worklogStoreRef.store;
+	};
+
+	const recordWorklog = (
+		kind: WorklogKind,
+		text: string,
+		opts?: { dedupeKey?: string; persist?: boolean; turnMetrics?: TurnMetrics },
+	) => {
+		const now = Date.now();
+		const added = appendWorklogEntry(worklog, { timestampMs: now, kind, text, dedupeKey: opts?.dedupeKey });
+		if (!added) return;
+		worklogVersion += 1;
+		if (persistWorklogToDisk && opts?.persist !== false) {
+			getWorklogStore().append({
+				ts: now,
+				sid: currentSessionId || "default",
+				k: kind,
+				t: text.trim(),
+				...(opts?.turnMetrics ? { m: toCompactTurnTelemetry(opts.turnMetrics) } : {}),
+			});
+		}
+		requestRenderRef?.();
+	};
+	let cachedTotals:
+		| {
+				sessionId: string;
+				leafId: string | null;
+				entryCount: number;
+				totalIn: number;
+				totalOut: number;
+				totalCacheRead: number;
+				totalCost: number;
+		  }
+		| undefined;
+
+	const telemetry: TelemetryState = {
+		phase: "idle",
+		requestStartedAt: 0,
+		firstTokenAt: undefined,
+		thinkingStartedAt: undefined,
+		lastDeltaAt: 0,
+		streamedChars: 0,
+		thinkingChars: 0,
+		visibleChars: 0,
+		thinkingBuffer: "",
+		lpEntropySum: 0,
+		lpTop1Sum: 0,
+		lpCount: 0,
+		lpHighConf: 0,
+		lpUncertain: 0,
+		activeToolName: undefined,
+		toolStartedAt: undefined,
+		pendingTimings: undefined,
+		lastTtftMs: undefined,
+		lastDecodeTokPerSec: undefined,
+		lastKvHitRate: undefined,
+		lastOutputTokens: undefined,
+		lastKnownPrefillTokPerSec: undefined,
+		lastTurn: undefined,
+		completedTurnCount: 0,
+		loopAlert: undefined,
+		stallAlert: undefined,
+		restoreThinkingLevel: undefined,
+		overrideThinkingLevel: undefined,
+	};
+
+	const stopTickTimer = () => {
+		if (tickTimer) {
+			clearInterval(tickTimer);
+			tickTimer = undefined;
+		}
+	};
+
+	const stopCompactTickTimer = () => {
+		if (compactTickTimer) {
+			clearInterval(compactTickTimer);
+			compactTickTimer = undefined;
+		}
+	};
+
+	const getCurrentCompactionPercent = (): number => {
+		const elapsedMs = Math.max(0, Date.now() - compactionLive.startedAt);
+		const pct = computeCompactionProgress({
+			phase: compactionLive.phase,
+			elapsedMs,
+			tokensBefore: compactionLive.tokensBefore,
+			keepRecentTokens: compactionLive.keepRecentTokens,
+			thinkingChars: compactionLive.thinkingChars,
+			summaryChars: compactionLive.summaryChars,
+			estPrefillTokPerSec: telemetry.lastKnownPrefillTokPerSec,
+			passIndex: compactionLive.passIndex,
+			totalPasses: compactionLive.totalPasses,
+			maxSeenPercent: compactionLive.maxSeenPercent,
+		});
+		compactionLive.maxSeenPercent = pct;
+		return pct;
+	};
+
+	const clearCompactionWidget = (ctx?: ExtensionContext) => {
+		stopCompactTickTimer();
+		compactionLive.active = false;
+		const target = ctx ?? activeCtx;
+		if (compactWidgetMounted && target?.hasUI) {
+			target.ui.setWidget("porkipi-compact", undefined);
+		}
+		compactWidgetMounted = false;
+		compactWidgetRenderRef = undefined;
+		requestRenderRef?.();
+	};
+
+	const mountCompactionWidget = (ctx: ExtensionContext) => {
+		if (!ctx.hasUI) return;
+		stopCompactTickTimer();
+		compactTickTimer = setInterval(() => {
+			if (!compactionLive.active) {
+				stopCompactTickTimer();
+				return;
+			}
+			compactSpinnerFrame = (compactSpinnerFrame + 1) % COMPACT_SPINNER_FRAMES.length;
+			compactWidgetRenderRef?.();
+			requestRenderRef?.();
+		}, 250);
+		if (typeof compactTickTimer.unref === "function") compactTickTimer.unref();
+
+		if (compactWidgetMounted) {
+			compactWidgetRenderRef?.();
+			requestRenderRef?.();
+			return;
+		}
+		compactWidgetMounted = true;
+		ctx.ui.setWidget("porkipi-compact", (tui, thm) => {
+			compactWidgetRenderRef = () => tui.requestRender();
+			return {
+				render(width: number): string[] {
+					if (!compactionLive.active) return [];
+					const now = Date.now();
+					const elapsedMs = Math.max(0, now - compactionLive.startedAt);
+					const phaseElapsedMs = Math.max(100, now - compactionLive.phaseStartedAt);
+					const pct = getCurrentCompactionPercent();
+					const bar = renderContextBar(pct / 100, 14);
+					const spin = COMPACT_SPINNER_FRAMES[compactSpinnerFrame % COMPACT_SPINNER_FRAMES.length];
+					const titleTag = compactionLive.reason === "manual" ? "COMPACT" : "AUTO-COMPACT";
+					const passPart =
+						compactionLive.totalPasses > 1 ? ` (${compactionLive.passIndex}/${compactionLive.totalPasses})` : "";
+
+					let stageDetail: string;
+					if (compactionLive.phase === "preparing") {
+						stageDetail = "Selecting cut point...";
+					} else if (compactionLive.phase === "prefill") {
+						const condenseTok = Math.max(0, compactionLive.tokensBefore - compactionLive.keepRecentTokens);
+						stageDetail = `Reading ~${formatCompactCount(condenseTok)} older tok on GPU`;
+					} else if (compactionLive.phase === "thinking") {
+						const estTok = Math.max(1, Math.round(compactionLive.thinkingChars / 4));
+						const tps = estTok / (phaseElapsedMs / 1000);
+						stageDetail = `Reasoning ~${formatCompactCount(estTok)} tok · ${tps.toFixed(1)} t/s`;
+					} else if (compactionLive.phase === "writing") {
+						const estTok = Math.max(1, Math.round(compactionLive.summaryChars / 4));
+						const tps = estTok / (phaseElapsedMs / 1000);
+						const sec = compactionLive.currentSection ? ` · ${compactionLive.currentSection}` : "";
+						stageDetail = `Writing summary ~${formatCompactCount(estTok)} tok · ${tps.toFixed(1)} t/s${sec}`;
+					} else {
+						stageDetail = "Saving checkpoint & refreshing context...";
+					}
+
+					const line1 =
+						thm.bold(thm.fg("warning", `${spin} ${titleTag}${passPart}`)) +
+						" " +
+						thm.fg("borderMuted", "[") +
+						thm.fg(pct >= 90 ? "accent" : "warning", bar) +
+						thm.fg("borderMuted", "] ") +
+						thm.bold(thm.fg("text", `${pct}%`)) +
+						thm.fg("borderMuted", " · ") +
+						thm.fg("mdLink", stageDetail) +
+						thm.fg("borderMuted", " · ") +
+						thm.fg("dim", `${formatDurationCompact(elapsedMs)} · Esc cancels`);
+
+					const condenseTok = Math.max(0, compactionLive.tokensBefore - compactionLive.keepRecentTokens);
+					const msgPart = compactionLive.messagesCount > 0 ? ` (${compactionLive.messagesCount} msgs)` : "";
+					const line2 = thm.fg(
+						"dim",
+						`  Condensing ~${formatCompactCount(condenseTok)} older tok${msgPart} → keeping newest ~${formatCompactCount(compactionLive.keepRecentTokens)} verbatim · KV prefix resets once after save`,
+					);
+
+					return [truncateToWidth(line1, width, "…"), truncateToWidth(line2, width, "…")];
+				},
+				invalidate() {},
+			};
+		});
+		compactWidgetRenderRef?.();
+		requestRenderRef?.();
+	};
+
+	const clearThinkingWidget = (ctx?: ExtensionContext) => {
+		const target = ctx ?? activeCtx;
+		if (thinkingWidgetMounted && target?.hasUI) {
+			target.ui.setWidget("porkipi-think", undefined);
+		}
+		thinkingWidgetMounted = false;
+	};
+
+	const clearAlertWidget = (ctx?: ExtensionContext) => {
+		const target = ctx ?? activeCtx;
+		if (alertWidgetMounted && target?.hasUI) {
+			target.ui.setWidget("porkipi-alert", undefined);
+		}
+		alertWidgetMounted = false;
+	};
+
+	const clearToastWidget = (ctx?: ExtensionContext) => {
+		if (toastTimer) {
+			clearTimeout(toastTimer);
+			toastTimer = undefined;
+		}
+		const target = ctx ?? activeCtx;
+		if (toastWidgetMounted && target?.hasUI) {
+			target.ui.setWidget("porkipi-toast", undefined);
+		}
+		toastWidgetMounted = false;
+		toastProfile = undefined;
+		requestRenderRef?.();
+	};
+
+	const showStartupToast = (ctx: ExtensionContext, durationMs = 4500) => {
+		if (!ctx.hasUI) return;
+		clearToastWidget(ctx);
+		const profile = detectModelProfile(ctx.model, {
+			targetWeightBytes: telemetry.lastTurn?.targetWeightBytes,
+			dflashWeightBytes: telemetry.lastTurn?.dflashWeightBytes,
+			kvCacheFormat: telemetry.lastTurn?.kvCacheFormat,
+		});
+		toastProfile = profile;
+		toastWidgetMounted = true;
+		ctx.ui.setWidget("porkipi-toast", (_tui, thm) => ({
+			render(width: number): string[] {
+				if (!toastProfile) return [];
+				const lead =
+					toastProfile.tier === "optimized"
+						? thm.fg("accent", "optimized for ") + thm.bold(thm.fg("text", toastProfile.displayName))
+						: toastProfile.tier === "supported"
+							? thm.fg("mdLink", "profile ") + thm.fg("text", toastProfile.displayName)
+							: thm.fg("dim", "detected ") + thm.fg("muted", toastProfile.displayName);
+				const line =
+					"  " +
+					lead +
+					thm.fg("borderMuted", " · ") +
+					thm.fg("dim", `${toastProfile.capabilityNote} · /explain · /system`);
+				return [truncateToWidth(line, width, "…")];
+			},
+			invalidate() {},
+		}));
+		requestRenderRef?.();
+		toastTimer = setTimeout(() => {
+			clearToastWidget(ctx);
+		}, durationMs);
+		if (typeof toastTimer.unref === "function") toastTimer.unref();
+	};
+
+	const stopToolProbeTimer = () => {
+		if (toolProbeTimer) {
+			clearInterval(toolProbeTimer);
+			toolProbeTimer = undefined;
+		}
+		toolProbeInFlight = false;
+	};
+
+	const probeActiveBashProcess = () => {
+		if (toolProbeInFlight || process.platform === "win32") return;
+		const primary = pickPrimaryActiveTool();
+		if (!primary || primary.toolName !== "bash") return;
+		toolProbeInFlight = true;
+		const callId = primary.toolCallId;
+		const targetDir = primary.targetDir ?? activeCtx?.cwd;
+		const startedAt = primary.startedAt;
+
+		execFile(
+			"ps",
+			["-axo", "pid=,ppid=,pcpu=,rss=,state=,comm="],
+			{ timeout: 1500, maxBuffer: 512 * 1024 },
+			(err, stdout) => {
+				const live = activeTools.get(callId);
+				if (!err && live && typeof stdout === "string") {
+					live.procInfo = parsePsDescendants(stdout, process.pid);
+				}
+				// Lightweight async 1-level check for files modified in targetDir since tool start
+				const finish = () => {
+					toolProbeInFlight = false;
+					if (activeTools.has(callId)) {
+						toolWidgetRenderRef?.();
+						requestRenderRef?.();
+					}
+				};
+				if (!live || !targetDir) {
+					finish();
+					return;
+				}
+				void (async () => {
+					try {
+						const entries = await readdir(targetDir, { withFileTypes: true });
+						let newest: { name: string; mtimeMs: number } | undefined;
+						let checked = 0;
+						for (const ent of entries) {
+							if (ent.name.startsWith(".")) continue;
+							if (!ent.isFile()) continue;
+							checked += 1;
+							if (checked > 80) break;
+							try {
+								const st = await stat(join(targetDir, ent.name));
+								if (st.mtimeMs >= startedAt - 1000 && (!newest || st.mtimeMs > newest.mtimeMs)) {
+									newest = { name: ent.name, mtimeMs: st.mtimeMs };
+								}
+							} catch {
+								// Ignore transient files
+							}
+						}
+						const stillLive = activeTools.get(callId);
+						if (stillLive && newest) {
+							stillLive.recentTouchedFile = newest;
+						}
+					} catch {
+						// Ignore inaccessible dirs
+					} finally {
+						finish();
+					}
+				})();
+			},
+		);
+	};
+
+	const startToolProbeTimer = () => {
+		stopToolProbeTimer();
+		probeActiveBashProcess();
+		toolProbeTimer = setInterval(() => {
+			if (activeTools.size === 0) {
+				stopToolProbeTimer();
+				return;
+			}
+			probeActiveBashProcess();
+		}, 2000);
+		if (typeof toolProbeTimer.unref === "function") toolProbeTimer.unref();
+	};
+
+	const clearToolWidget = (ctx?: ExtensionContext) => {
+		stopToolProbeTimer();
+		activeTools.clear();
+		const target = ctx ?? activeCtx;
+		if (toolWidgetMounted && target?.hasUI) {
+			target.ui.setWidget("porkipi-tool", undefined);
+		}
+		toolWidgetMounted = false;
+		toolWidgetRenderRef = undefined;
+		requestRenderRef?.();
+	};
+
+	const pickPrimaryActiveTool = (): ToolLiveState | undefined => {
+		let fallback: ToolLiveState | undefined;
+		for (const item of activeTools.values()) {
+			if (item.toolName === "bash" || item.toolName === "web_fetch" || item.toolName.startsWith("mcp__")) {
+				return item;
+			}
+			fallback = item;
+		}
+		return fallback;
+	};
+
+	const mountToolWidget = (ctx: ExtensionContext) => {
+		if (!ctx.hasUI) return;
+		if (toolWidgetMounted) {
+			toolWidgetRenderRef?.();
+			requestRenderRef?.();
+			return;
+		}
+		toolWidgetMounted = true;
+		ctx.ui.setWidget("porkipi-tool", (tui, thm) => {
+			toolWidgetRenderRef = () => tui.requestRender();
+			return {
+				render(width: number): string[] {
+					const toolLive = pickPrimaryActiveTool();
+					if (!toolLive) return [];
+					const now = Date.now();
+					const elapsedMs = Math.max(0, now - toolLive.startedAt);
+					const isLongTool =
+						toolLive.toolName === "bash" ||
+						toolLive.toolName === "web_fetch" ||
+						toolLive.toolName.startsWith("mcp__");
+					// Avoid flashing for sub-second local file reads/greps
+					if (!isLongTool && elapsedMs < 1000) return [];
+
+					const spin = COMPACT_SPINNER_FRAMES[toolSpinnerFrame % COMPACT_SPINNER_FRAMES.length];
+					const label = toolLive.toolName.replace(/^mcp__/, "").toUpperCase();
+					const extraCount = activeTools.size > 1 ? ` (+${activeTools.size - 1})` : "";
+
+					let bar: string;
+					let timePart: string;
+					if (toolLive.timeoutSec && toolLive.timeoutSec > 0) {
+						const ratio = Math.min(1, elapsedMs / (toolLive.timeoutSec * 1000));
+						bar = renderContextBar(ratio, 10);
+						timePart = `${formatDurationCompact(elapsedMs)} / ${formatDurationCompact(toolLive.timeoutSec * 1000)}`;
+					} else {
+						bar = renderPulseBar(toolSpinnerFrame, 10, 3);
+						timePart = formatDurationCompact(elapsedMs);
+					}
+
+					let ioPart: string;
+					if (toolLive.outputBytes > 0) {
+						const sinceMs = toolLive.lastOutputAt ? now - toolLive.lastOutputAt : 0;
+						const freshness = sinceMs < 2000 ? "streaming" : `quiet ${formatDurationCompact(sinceMs)}`;
+						ioPart = `${toolLive.outputLines} lines (${formatMemBytes(toolLive.outputBytes)} · ${freshness})`;
+					} else if (toolLive.procInfo) {
+						const piInfo = toolLive.procInfo;
+						const stateWord = piInfo.isRunning ? "active" : "waiting/API";
+						const pipeHint = toolLive.bufferedByPipe ? ` · | ${toolLive.bufferedByPipe} buffers stdout` : "";
+						ioPart = `${piInfo.leafName} ${stateWord} (CPU ${piInfo.totalCpuPct.toFixed(1)}% · ${formatMemBytes(piInfo.totalRssBytes)})${pipeHint}`;
+					} else if (toolLive.bufferedByPipe && elapsedMs >= 2000) {
+						ioPart = `buffered by | ${toolLive.bufferedByPipe} until exit`;
+					} else if (elapsedMs >= 3000) {
+						ioPart = "running quietly (no stdout yet)";
+					} else {
+						ioPart = "running…";
+					}
+
+					const touchedNote =
+						toolLive.recentTouchedFile && now - toolLive.recentTouchedFile.mtimeMs < 600_000
+							? ` · edited ${toolLive.recentTouchedFile.name} ${formatDurationCompact(Math.max(0, now - toolLive.recentTouchedFile.mtimeMs))} ago`
+							: "";
+
+					const line1 =
+						thm.bold(thm.fg("warning", `${spin} ${label}${extraCount}`)) +
+						" " +
+						thm.fg("borderMuted", "[") +
+						thm.fg("warning", bar) +
+						thm.fg("borderMuted", "] ") +
+						thm.bold(thm.fg("text", timePart)) +
+						thm.fg("borderMuted", " · ") +
+						thm.fg("mdLink", `${ioPart}${touchedNote}`) +
+						thm.fg("borderMuted", " · ") +
+						thm.fg("dim", "Esc aborts");
+
+					const out: string[] = [truncateToWidth(line1, width, "…")];
+					if (toolLive.commandSummary) {
+						const prefix = toolLive.toolName === "bash" ? "  $ " : "  ▸ ";
+						out.push(truncateToWidth(thm.fg("dim", `${prefix}${toolLive.commandSummary}`), width, "…"));
+					}
+					for (const tailLine of toolLive.tailLines.slice(-2)) {
+						out.push(truncateToWidth(`${thm.fg("border", "  │ ")}${thm.fg("muted", tailLine)}`, width, "…"));
+					}
+					return out;
+				},
+				invalidate() {},
+			};
+		});
+		toolWidgetRenderRef?.();
+		requestRenderRef?.();
+	};
+
+	const renderAlertWidget = (ctx: ExtensionContext, message: string, severe: boolean) => {
+		if (!ctx.hasUI) return;
+		alertWidgetMounted = true;
+		ctx.ui.setWidget("porkipi-alert", (_tui, thm) => ({
+			render(width: number): string[] {
+				const tag = severe ? thm.bold(thm.fg("error", " ⚠ ALERT ")) : thm.bold(thm.fg("warning", " ⚠ WATCHDOG "));
+				const body = `${tag} ${thm.fg("text", message)} ${thm.fg("dim", "(Option+M force-push · Esc abort)")}`;
+				return [truncateToWidth(body, width, "…")];
+			},
+			invalidate() {},
+		}));
+	};
+
+	const updateThinkingWidget = (ctx: ExtensionContext) => {
+		if (!ctx.hasUI) return;
+		if (!config.ticker || telemetry.phase !== "thinking" || telemetry.thinkingBuffer.trim().length === 0) {
+			clearThinkingWidget(ctx);
+			return;
+		}
+		// Mount once per thinking phase; render() reads live telemetry directly on each TUI redraw.
+		if (thinkingWidgetMounted) return;
+		thinkingWidgetMounted = true;
+		ctx.ui.setWidget("porkipi-think", (_tui, thm) => ({
+			render(width: number): string[] {
+				const now = Date.now();
+				const elapsedMs = Math.max(100, now - (telemetry.thinkingStartedAt ?? telemetry.requestStartedAt));
+				const estTokens = Math.max(1, Math.round(telemetry.thinkingChars / 4));
+				const tokPerSec = estTokens / (elapsedMs / 1000);
+				const modelLabel = (ctx.model?.id ?? "local").toUpperCase();
+				const header =
+					thm.fg("border", "┌─ ") +
+					thm.bold(thm.fg("mdLink", `${modelLabel} THINKING`)) +
+					thm.fg(
+						"dim",
+						` · ~${formatTokens(estTokens)} tok · ${formatDurationCompact(elapsedMs)} · ${tokPerSec.toFixed(1)} tok/s`,
+					) +
+					thm.fg("border", " ── ") +
+					thm.fg("dim", "Option+M force-push · Esc abort");
+				const thoughtLines = formatRollingThoughtLines(telemetry.thinkingBuffer, Math.max(24, width - 5), 3);
+				const out = [truncateToWidth(header, width, "…")];
+				for (const line of thoughtLines) {
+					out.push(truncateToWidth(`${thm.fg("border", "│")}  ${thm.fg("thinkingText", line)}`, width, "…"));
+				}
+				return out;
+			},
+			invalidate() {},
+		}));
+	};
+
+	const startTickTimer = (ctx: ExtensionContext) => {
+		stopTickTimer();
+		tickTimer = setInterval(() => {
+			if (telemetry.phase === "idle") {
+				stopTickTimer();
+				return;
+			}
+			// Stall detection while waiting on provider (not while executing a bash/tool command)
+			if (
+				config.watchdog !== "off" &&
+				(telemetry.phase === "thinking" || telemetry.phase === "streaming") &&
+				telemetry.lastDeltaAt > 0
+			) {
+				const silentMs = Date.now() - telemetry.lastDeltaAt;
+				if (silentMs >= 30_000 && !telemetry.stallAlert) {
+					telemetry.stallAlert = `Stream silent for ${Math.round(silentMs / 1000)}s`;
+					renderAlertWidget(ctx, telemetry.stallAlert, false);
+					recordWorklog("ALERT", telemetry.stallAlert, { dedupeKey: "stall" });
+				}
+			}
+			// Capture rotating live educational blurbs into in-memory /worklog once per 10s slot (not persisted to disk to avoid boilerplate bloat)
+			if (config.learn && (telemetry.phase === "thinking" || telemetry.phase === "streaming")) {
+				const now = Date.now();
+				const elapsedMs =
+					telemetry.phase === "thinking"
+						? now - (telemetry.thinkingStartedAt ?? telemetry.requestStartedAt)
+						: now - (telemetry.firstTokenAt ?? telemetry.requestStartedAt);
+				const slot = Math.floor(Math.max(0, elapsedMs) / 10_000);
+				const slotKey = `live:${telemetry.completedTurnCount}:${telemetry.phase}:${slot}`;
+				if (slotKey !== lastLoggedLiveSlotKey) {
+					lastLoggedLiveSlotKey = slotKey;
+					const chars = telemetry.phase === "thinking" ? telemetry.thinkingChars : telemetry.streamedChars;
+					const estTok = chars > 0 ? Math.max(1, Math.round(chars / 4)) : undefined;
+					const liveTps = estTok && elapsedMs >= 100 ? estTok / (elapsedMs / 1000) : undefined;
+					const blurb = buildLearningMicroInsight(telemetry.lastTurn, telemetry.completedTurnCount, {
+						phase: telemetry.phase,
+						elapsedMs,
+						estTokens: estTok,
+						liveTokPerSec: liveTps,
+					});
+					recordWorklog("LEARN", blurb, { dedupeKey: slotKey, persist: false });
+				}
+			}
+			if (telemetry.phase === "thinking" && config.ticker) {
+				updateThinkingWidget(ctx);
+			}
+			if (activeTools.size > 0) {
+				toolSpinnerFrame = (toolSpinnerFrame + 1) % 1000;
+				toolWidgetRenderRef?.();
+			}
+			requestRenderRef?.();
+		}, 250);
+		if (typeof tickTimer.unref === "function") tickTimer.unref();
+	};
+
+	const installPorkiFooter = (ctx: ExtensionContext) => {
+		if (!ctx.hasUI) return;
+		if (!config.hud) {
+			ctx.ui.setFooter(undefined);
+			requestRenderRef = undefined;
+			return;
+		}
+		ctx.ui.setFooter((tui, thm, footerData) => {
+			requestRenderRef = () => tui.requestRender();
+			const unsubBranch = footerData.onBranchChange(() => tui.requestRender());
+
+			const renderLeftRight = (left: string, right: string, width: number): string => {
+				const lw = visibleWidth(left);
+				const rw = visibleWidth(right);
+				if (lw + 2 + rw <= width) {
+					return `${left}${" ".repeat(width - lw - rw)}${right}`;
+				}
+				const maxLeft = Math.max(8, width - rw - 2);
+				if (maxLeft >= 12 && rw < width - 10) {
+					const truncLeft = truncateToWidth(left, maxLeft, "…");
+					const pad = Math.max(1, width - visibleWidth(truncLeft) - rw);
+					return `${truncLeft}${" ".repeat(pad)}${right}`;
+				}
+				return truncateToWidth(`${left}  ${right}`, width, "…");
+			};
+
+			const buildPhaseBadge = (): string => {
+				const now = Date.now();
+				if (compactionLive.active) {
+					const pct = getCurrentCompactionPercent();
+					const bar = renderContextBar(pct / 100, 8);
+					const secs = formatDurationCompact(now - compactionLive.startedAt);
+					return (
+						thm.bold(thm.fg("warning", `COMPACT ${pct}%`)) +
+						thm.fg("borderMuted", " [") +
+						thm.fg(pct >= 90 ? "accent" : "warning", bar) +
+						thm.fg("borderMuted", "]") +
+						thm.fg("dim", ` ${secs}`)
+					);
+				}
+				if (telemetry.phase === "prefill") {
+					const secs = formatDurationCompact(now - telemetry.requestStartedAt);
+					return thm.bold(thm.fg("warning", `PREFILL ${secs}`));
+				}
+				if (telemetry.phase === "thinking") {
+					const elapsed = Math.max(100, now - (telemetry.thinkingStartedAt ?? telemetry.requestStartedAt));
+					const estTok = Math.max(1, Math.round(telemetry.thinkingChars / 4));
+					const tps = estTok / (elapsed / 1000);
+					return (
+						thm.bold(thm.fg("mdLink", `THINK ~${formatTokens(estTok)}`)) +
+						thm.fg("dim", ` · ${tps.toFixed(1)} t/s · ${formatDurationCompact(elapsed)}`)
+					);
+				}
+				if (telemetry.phase === "streaming") {
+					const elapsed = Math.max(100, now - (telemetry.firstTokenAt ?? telemetry.requestStartedAt));
+					const estTok = Math.max(1, Math.round(telemetry.streamedChars / 4));
+					const tps = estTok / (elapsed / 1000);
+					return thm.bold(thm.fg("accent", `STREAM ${tps.toFixed(1)} t/s`));
+				}
+				if (telemetry.phase === "tool") {
+					const secs = formatDurationCompact(now - (telemetry.toolStartedAt ?? now));
+					return (
+						thm.bold(thm.fg("warning", `TOOL ${telemetry.activeToolName ?? "tool"}`)) + thm.fg("dim", ` ${secs}`)
+					);
+				}
+				// Idle: show last turn PGX telemetry
+				const parts: string[] = [thm.fg("accent", "READY")];
+				const lt = telemetry.lastTurn;
+				if (telemetry.lastDecodeTokPerSec !== undefined && telemetry.lastDecodeTokPerSec > 0) {
+					parts.push(thm.fg("mdLink", `${telemetry.lastDecodeTokPerSec.toFixed(1)} t/s`));
+				}
+				if (lt?.dflashTokPerRound !== undefined && lt.dflashTokPerRound >= 1.1) {
+					const dfText = `DFLASH ${lt.dflashTokPerRound.toFixed(1)}x`;
+					parts.push(
+						lt.dflashTokPerRound >= 3.0
+							? thm.fg("mdLink", dfText)
+							: lt.dflashTokPerRound >= 2.0
+								? thm.fg("accent", dfText)
+								: thm.fg("muted", dfText),
+					);
+				}
+				if (lt) {
+					const arch = resolveModelArchSpec(lt.modelId, {
+						targetWeightBytes: lt.targetWeightBytes,
+						dflashWeightBytes: lt.dflashWeightBytes,
+						kvCacheFormat: lt.kvCacheFormat,
+					});
+					const roof = arch ? computeRooflineStats(lt, arch) : undefined;
+					if (roof && roof.impliedMinSpecMultiplier === undefined) {
+						const bwPct = Math.min(100, Math.round(roof.bandwidthUtilPct));
+						const bwText = `BW ${bwPct}%`;
+						parts.push(
+							bwPct >= 80
+								? thm.fg("mdLink", bwText)
+								: bwPct >= 50
+									? thm.fg("accent", bwText)
+									: thm.fg("dim", bwText),
+						);
+					}
+				}
+				if (lt?.prefillTokPerSec !== undefined && lt.prefillTokPerSec >= 100 && lt.promptNew >= 64) {
+					parts.push(thm.fg("dim", `PP ${formatCompactCount(lt.prefillTokPerSec)}/s`));
+				}
+				if (telemetry.lastTtftMs !== undefined) {
+					parts.push(thm.fg("dim", `TTFT ${formatDurationCompact(telemetry.lastTtftMs)}`));
+				}
+				if (telemetry.lastKvHitRate !== undefined) {
+					const pct = telemetry.lastKvHitRate;
+					const displayPct = pct > 99 && pct < 100 ? 99 : Math.round(pct);
+					const kvText = `KV ${displayPct}%`;
+					parts.push(
+						pct >= 80
+							? thm.fg("accent", kvText)
+							: pct >= 40
+								? thm.fg("warning", kvText)
+								: thm.fg("error", kvText),
+					);
+				}
+				return parts.join(thm.fg("borderMuted", " · "));
+			};
+
+			return {
+				render(width: number): string[] {
+					const cwdText = formatCwdForFooter(ctx.cwd, process.env.HOME || process.env.USERPROFILE);
+					const branch = footerData.getGitBranch();
+					const sessionName = pi.getSessionName();
+					let pathBlock =
+						thm.bold(thm.fg("accent", "PORKIPI")) + thm.fg("borderMuted", " // ") + thm.fg("muted", cwdText);
+					if (branch) pathBlock += thm.fg("mdLink", ` (${branch})`);
+					if (sessionName) pathBlock += thm.fg("dim", ` · ${sessionName}`);
+
+					const line1 = renderLeftRight(pathBlock, buildPhaseBadge(), width);
+
+					// Context pressure bar tuned for local 30B models (Muse 262k window)
+					const usage = ctx.getContextUsage();
+					const ctxWindow = usage?.contextWindow ?? ctx.model?.contextWindow ?? 0;
+					const ctxTokens = usage?.tokens ?? 0;
+					const ctxPercent = usage?.percent ?? (ctxWindow > 0 ? (ctxTokens / ctxWindow) * 100 : 0);
+					const bar = renderContextBar(ctxPercent / 100, 10);
+
+					// Local 30B quality/prefill color thresholds: green < 32k, mint 32-64k, amber 64-128k, red > 128k (or > 75%)
+					const barColor =
+						ctxTokens > 128_000 || ctxPercent > 75
+							? "error"
+							: ctxTokens > 64_000 || ctxPercent > 50
+								? "warning"
+								: ctxTokens > 32_000
+									? "mdLink"
+									: "accent";
+
+					const ctxDisplay =
+						usage?.tokens != null
+							? `${formatTokens(ctxTokens)}/${formatTokens(ctxWindow)} ${ctxPercent.toFixed(0)}%`
+							: `?/${formatTokens(ctxWindow)}`;
+
+					// Session totals cached by (sessionId, leafId, entryCount) so streaming renders stay O(1)
+					const sessionId = ctx.sessionManager.getSessionId();
+					const leafId = ctx.sessionManager.getLeafId();
+					const entries = ctx.sessionManager.getEntries();
+					if (
+						!cachedTotals ||
+						cachedTotals.sessionId !== sessionId ||
+						cachedTotals.leafId !== leafId ||
+						cachedTotals.entryCount !== entries.length
+					) {
+						let totalIn = 0;
+						let totalOut = 0;
+						let totalCacheRead = 0;
+						let totalCost = 0;
+						for (const entry of entries) {
+							if (entry.type === "usage" && entry.usage) {
+								totalIn += entry.usage.input ?? 0;
+								totalOut += entry.usage.output ?? 0;
+								totalCacheRead += entry.usage.cacheRead ?? 0;
+								totalCost += entry.usage.cost?.total ?? 0;
+							} else if (entry.type === "message" && entry.message.role === "assistant" && entry.message.usage) {
+								totalIn += entry.message.usage.input ?? 0;
+								totalOut += entry.message.usage.output ?? 0;
+								totalCacheRead += entry.message.usage.cacheRead ?? 0;
+								totalCost += entry.message.usage.cost?.total ?? 0;
+							} else if (
+								entry.type === "message" &&
+								entry.message.role === "toolResult" &&
+								entry.message.usage
+							) {
+								totalIn += entry.message.usage.input ?? 0;
+								totalOut += entry.message.usage.output ?? 0;
+								totalCacheRead += entry.message.usage.cacheRead ?? 0;
+								totalCost += entry.message.usage.cost?.total ?? 0;
+							} else if ((entry.type === "branch_summary" || entry.type === "compaction") && entry.usage) {
+								totalIn += entry.usage.input ?? 0;
+								totalOut += entry.usage.output ?? 0;
+								totalCacheRead += entry.usage.cacheRead ?? 0;
+								totalCost += entry.usage.cost?.total ?? 0;
+							}
+						}
+						cachedTotals = {
+							sessionId,
+							leafId,
+							entryCount: entries.length,
+							totalIn,
+							totalOut,
+							totalCacheRead,
+							totalCost,
+						};
+					}
+					const { totalIn, totalOut, totalCacheRead, totalCost } = cachedTotals;
+
+					const leftStats: string[] = [
+						thm.fg("borderMuted", "[") + thm.fg(barColor, bar) + thm.fg("borderMuted", "]"),
+						thm.fg(barColor, ctxDisplay),
+					];
+					if (ctxTokens > 0) {
+						const activeArch = resolveModelArchSpec(
+							ctx.model ? `${ctx.model.provider}/${ctx.model.id}` : telemetry.lastTurn?.modelId,
+							{
+								targetWeightBytes: telemetry.lastTurn?.targetWeightBytes,
+								dflashWeightBytes: telemetry.lastTurn?.dflashWeightBytes,
+								kvCacheFormat: telemetry.lastTurn?.kvCacheFormat,
+							},
+						);
+						if (activeArch) {
+							const kvMem = computeKvMemoryStats(activeArch, ctxTokens);
+							if (kvMem.kvTotalBytes > 0) {
+								leftStats.push(thm.fg("dim", `${formatMemBytes(kvMem.kvTotalBytes)} KV`));
+							}
+						}
+					}
+					if (config.autoCompactPercent > 0) {
+						leftStats.push(thm.fg("dim", `auto ${config.autoCompactPercent}%`));
+					}
+					if (totalIn > 0 || totalOut > 0) {
+						const ioParts = [`↑${formatTokens(totalIn)}`, `↓${formatTokens(totalOut)}`];
+						if (totalCacheRead > 0) ioParts.push(`R${formatTokens(totalCacheRead)}`);
+						leftStats.push(thm.fg("dim", ioParts.join(" ")));
+					}
+					if (telemetry.lastTurn?.bpeCharsPerToken !== undefined && telemetry.lastTurn.predictedTokens >= 16) {
+						leftStats.push(thm.fg("dim", `${telemetry.lastTurn.bpeCharsPerToken.toFixed(1)} ch/tok`));
+					}
+					if (
+						telemetry.lastTurn?.meanEntropyBits !== undefined &&
+						(telemetry.lastTurn.entropyTokenCount ?? 0) >= 4
+					) {
+						const h = telemetry.lastTurn.meanEntropyBits;
+						const hColor = h >= 1.5 ? "warning" : h <= 0.6 ? "accent" : "dim";
+						leftStats.push(thm.fg(hColor, `ent ${h.toFixed(2)}b`));
+					}
+					if (
+						telemetry.lastTurn &&
+						telemetry.lastTurn.reasoningTokens > 0 &&
+						telemetry.lastTurn.predictedTokens > 0
+					) {
+						const thinkPct = Math.round(
+							(telemetry.lastTurn.reasoningTokens / telemetry.lastTurn.predictedTokens) * 100,
+						);
+						leftStats.push(thm.fg(thinkPct >= 75 ? "warning" : "dim", `think ${thinkPct}%`));
+					}
+					if (totalCost > 0) {
+						leftStats.push(thm.fg("dim", `$${totalCost.toFixed(3)}`));
+					}
+					if (config.watchdog === "auto") {
+						leftStats.push(thm.fg("warning", "AUTO-GUARD"));
+					}
+
+					// Right side: active provider/model + thinking effort pill
+					const modelId = ctx.model ? `${ctx.model.provider}/${ctx.model.id}` : "no-model";
+					const thinking = pi.getThinkingLevel();
+					const thinkingColor = thm.getThinkingBorderColor(thinking);
+					let modelRight = thm.fg("muted", modelId);
+					if (ctx.model?.reasoning) {
+						const tag = telemetry.overrideThinkingLevel !== undefined ? `${thinking} (1-turn)` : thinking;
+						modelRight += thm.fg("borderMuted", " · ") + thinkingColor(tag);
+					}
+
+					// Fit whole metric pills so narrow terminals drop trailing pills cleanly instead of chopping a metric mid-token
+					const maxLeftWidth = Math.max(12, width - visibleWidth(modelRight) - 2);
+					let fittedLeft = "";
+					let fittedWidth = 0;
+					for (let i = 0; i < leftStats.length; i++) {
+						const pill = leftStats[i];
+						const sep = i === 0 ? "" : " ";
+						const pw = visibleWidth(pill) + sep.length;
+						if (i > 0 && fittedWidth + pw > maxLeftWidth) break;
+						fittedLeft += sep + pill;
+						fittedWidth += pw;
+					}
+
+					const line2 = renderLeftRight(fittedLeft, modelRight, width);
+					const lines = [line1, line2];
+
+					if (config.learn) {
+						if (compactionLive.active) {
+							const phaseElapsedMs = Math.max(100, Date.now() - compactionLive.phaseStartedAt);
+							let compactNarration: string;
+							if (compactionLive.phase === "preparing" || compactionLive.phase === "prefill") {
+								const condenseTok = Math.max(0, compactionLive.tokensBefore - compactionLive.keepRecentTokens);
+								compactNarration = `[COMPACT 1/3] GPU prefilling ~${formatCompactCount(condenseTok)} older tok to summarize (keeping ~${formatCompactCount(compactionLive.keepRecentTokens)} verbatim)`;
+							} else if (compactionLive.phase === "thinking") {
+								const estTok = Math.max(1, Math.round(compactionLive.thinkingChars / 4));
+								const tps = estTok / (phaseElapsedMs / 1000);
+								compactNarration = `[COMPACT 2/3] Reasoning over history (~${formatCompactCount(estTok)} tok · ${tps.toFixed(1)} t/s) — distilling files & decisions`;
+							} else if (compactionLive.phase === "writing") {
+								const estTok = Math.max(1, Math.round(compactionLive.summaryChars / 4));
+								const tps = estTok / (phaseElapsedMs / 1000);
+								const sec = compactionLive.currentSection ? ` (${compactionLive.currentSection})` : "";
+								compactNarration = `[COMPACT 3/3] Streaming summary (~${formatCompactCount(estTok)} tok · ${tps.toFixed(1)} t/s)${sec} — KV resets once after save`;
+							} else {
+								compactNarration = "[COMPACT] Saving checkpoint & refreshing context window...";
+							}
+							const learnLine =
+								thm.fg("warning", "live") +
+								thm.fg("borderMuted", " // ") +
+								thm.fg("dim", compactNarration) +
+								thm.fg("borderMuted", " · ") +
+								thm.fg("muted", "/explain compact");
+							lines.push(truncateToWidth(learnLine, width, "…"));
+						} else {
+							const now = Date.now();
+							const liveElapsedMs =
+								telemetry.phase === "prefill"
+									? now - telemetry.requestStartedAt
+									: telemetry.phase === "thinking"
+										? now - (telemetry.thinkingStartedAt ?? telemetry.requestStartedAt)
+										: telemetry.phase === "streaming"
+											? now - (telemetry.firstTokenAt ?? telemetry.requestStartedAt)
+											: telemetry.phase === "tool"
+												? now - (telemetry.toolStartedAt ?? now)
+												: 0;
+							const liveChars =
+								telemetry.phase === "thinking" ? telemetry.thinkingChars : telemetry.streamedChars;
+							const liveEstTok = liveChars > 0 ? Math.max(1, Math.round(liveChars / 4)) : undefined;
+							const liveTps =
+								liveEstTok && liveElapsedMs >= 100 ? liveEstTok / (liveElapsedMs / 1000) : undefined;
+							const insight = buildLearningMicroInsight(telemetry.lastTurn, telemetry.completedTurnCount, {
+								phase: telemetry.phase,
+								elapsedMs: liveElapsedMs,
+								estTokens: liveEstTok,
+								liveTokPerSec: liveTps,
+								activeToolName: telemetry.activeToolName,
+								contextTokens: ctxTokens,
+								contextWindow: ctxWindow,
+							});
+							const learnLabel = telemetry.phase === "idle" ? "learn" : "live";
+							const learnLine =
+								thm.fg(telemetry.phase === "idle" ? "mdLink" : "accent", learnLabel) +
+								thm.fg("borderMuted", " // ") +
+								thm.fg("dim", insight) +
+								thm.fg("borderMuted", " · ") +
+								thm.fg("muted", "/explain");
+							lines.push(truncateToWidth(learnLine, width, "…"));
+						}
+					}
+
+					const statuses = footerData.getExtensionStatuses();
+					if (statuses.size > 0) {
+						const statusLine = Array.from(statuses.entries())
+							.sort(([a], [b]) => a.localeCompare(b))
+							.map(([, val]) => val.replace(/[\r\n\t]+/g, " ").trim())
+							.filter(Boolean)
+							.join(" · ");
+						if (statusLine) {
+							lines.push(truncateToWidth(thm.fg("dim", statusLine), width, "…"));
+						}
+					}
+					return lines;
+				},
+				invalidate() {},
+				dispose() {
+					unsubBranch();
+					requestRenderRef = undefined;
+				},
+			};
+		});
+	};
+
+	const resetTurnTelemetry = (ctx?: ExtensionContext) => {
+		stopTickTimer();
+		telemetry.phase = "idle";
+		telemetry.activeToolName = undefined;
+		telemetry.toolStartedAt = undefined;
+		telemetry.thinkingBuffer = "";
+		telemetry.loopAlert = undefined;
+		telemetry.stallAlert = undefined;
+		lastLoopCheckChars = 0;
+		clearThinkingWidget(ctx);
+		clearAlertWidget(ctx);
+		clearToolWidget(ctx);
+		requestRenderRef?.();
+	};
+
+	const resetCompletedStats = () => {
+		telemetry.pendingTimings = undefined;
+		telemetry.lastTtftMs = undefined;
+		telemetry.lastDecodeTokPerSec = undefined;
+		telemetry.lastKvHitRate = undefined;
+		telemetry.lastOutputTokens = undefined;
+		telemetry.lastKnownPrefillTokPerSec = undefined;
+		telemetry.lastTurn = undefined;
+		telemetry.completedTurnCount = 0;
+		cachedTotals = undefined;
+	};
+
+	const setThinkingLevelInternal = (level: ThinkingLevel) => {
+		internalThinkingChange = true;
+		try {
+			pi.setThinkingLevel(level);
+		} finally {
+			internalThinkingChange = false;
+		}
+	};
+
+	const hydrateLastTurnFromBranch = (ctx: ExtensionContext) => {
+		const branch = ctx.sessionManager.getBranch();
+		for (let i = branch.length - 1; i >= 0; i--) {
+			const entry = branch[i];
+			if (entry.type !== "message" || entry.message.role !== "assistant" || !entry.message.usage) continue;
+			const u = entry.message.usage;
+			const promptNew = u.input ?? 0;
+			const promptReused = u.cacheRead ?? 0;
+			const promptTotal = promptNew + promptReused + (u.cacheWrite ?? 0);
+			const outTokens = u.output ?? 0;
+			if (promptTotal === 0 && outTokens === 0) continue;
+			const kvHitRate = promptTotal > 0 ? (promptReused / promptTotal) * 100 : undefined;
+			let thinkChars = 0;
+			if (Array.isArray(entry.message.content)) {
+				for (const b of entry.message.content) {
+					if (b && typeof b === "object" && b.type === "thinking" && typeof b.thinking === "string") {
+						thinkChars += b.thinking.length;
+					}
+				}
+			}
+			const usageReasoning =
+				"reasoning" in u && typeof (u as { reasoning?: unknown }).reasoning === "number"
+					? ((u as { reasoning: number }).reasoning ?? 0)
+					: 0;
+			const reasoningTokens =
+				usageReasoning > 0 ? usageReasoning : thinkChars > 0 ? Math.min(outTokens, Math.round(thinkChars / 4)) : 0;
+			const ctxUsage = ctx.getContextUsage();
+			telemetry.lastKvHitRate = kvHitRate;
+			telemetry.lastOutputTokens = outTokens;
+			telemetry.lastTurn = {
+				modelId: ctx.model ? `${ctx.model.provider}/${ctx.model.id}` : "unknown",
+				promptNew,
+				promptReused,
+				predictedTokens: outTokens,
+				reasoningTokens,
+				answerTokens: Math.max(0, outTokens - reasoningTokens),
+				kvHitRate,
+				contextTokens: ctxUsage?.tokens ?? undefined,
+				contextWindow: ctxUsage?.contextWindow ?? ctx.model?.contextWindow,
+			};
+			break;
+		}
+	};
+
+	// ── Lifecycle Hooks ───────────────────────────────────────────────────────
+
+	pi.on("session_start", (_event, ctx) => {
+		activeCtx = ctx;
+		telemetry.restoreThinkingLevel = undefined;
+		telemetry.overrideThinkingLevel = undefined;
+		sawCompletedAssistantTurn = false;
+		autoCompactInFlight = false;
+		pendingMidTaskAutoCompact = false;
+		lastPostCompactPercent = undefined;
+		compactTriggerSource = undefined;
+		lastCompaction = undefined;
+		clearCompactionWidget(ctx);
+		currentSessionId = ctx.sessionManager.getSessionId();
+		persistWorklogToDisk = Boolean(ctx.sessionManager.getSessionFile());
+		worklog.length = 0;
+		lastLoggedLiveSlotKey = undefined;
+		resetCompletedStats();
+		resetTurnTelemetry(ctx);
+		hydrateLastTurnFromBranch(ctx);
+		const modelLabel = ctx.model ? `${ctx.model.provider}/${ctx.model.id}` : "no-model";
+		if (persistWorklogToDisk) {
+			const store = getWorklogStore();
+			store.maybeRotateAndPrune();
+			const restored = store.loadSessionEntries(currentSessionId, 500);
+			if (restored.length > 0) {
+				worklog.push(...restored);
+				recordWorklog(
+					"SESSION",
+					`Resumed session on ${modelLabel} (effort=${pi.getThinkingLevel()} · ${restored.length} prior events hydrated)`,
+				);
+			} else {
+				recordWorklog("SESSION", `Started session on ${modelLabel} (effort=${pi.getThinkingLevel()})`);
+			}
+		} else {
+			recordWorklog("SESSION", `Started ephemeral session on ${modelLabel} (effort=${pi.getThinkingLevel()})`);
+		}
+		installPorkiFooter(ctx);
+		if (ctx.hasUI) {
+			ctx.ui.setHiddenThinkingLabel("Reasoning hidden (Ctrl+T to expand)");
+			showStartupToast(ctx);
+		}
+	});
+
+	pi.on("model_select", (_event, ctx) => {
+		activeCtx = ctx;
+		telemetry.pendingTimings = undefined;
+		telemetry.lastTtftMs = undefined;
+		telemetry.lastDecodeTokPerSec = undefined;
+		telemetry.lastKvHitRate = undefined;
+		telemetry.lastOutputTokens = undefined;
+		telemetry.lastKnownPrefillTokPerSec = undefined;
+		telemetry.lastTurn = undefined;
+		if (ctx.model) {
+			recordWorklog("MODEL", `Switched model to ${ctx.model.provider}/${ctx.model.id}`);
+		}
+		if (ctx.hasUI) {
+			showStartupToast(ctx);
+		}
+		requestRenderRef?.();
+	});
+
+	pi.on("thinking_level_select", (event) => {
+		if (!internalThinkingChange && telemetry.overrideThinkingLevel !== undefined) {
+			// User manually changed effort (/effort, /thinking, Shift+Tab) — don't clobber on turn end.
+			telemetry.restoreThinkingLevel = undefined;
+			telemetry.overrideThinkingLevel = undefined;
+		}
+		if (!internalThinkingChange) {
+			recordWorklog("EFFORT", `Reasoning effort changed to ${event.level}`);
+		}
+		requestRenderRef?.();
+	});
+
+	pi.on("session_tree", () => {
+		cachedTotals = undefined;
+		requestRenderRef?.();
+	});
+
+	pi.on("session_shutdown", () => {
+		stopTickTimer();
+		stopCompactTickTimer();
+		stopToolProbeTimer();
+		clearToastWidget();
+	});
+
+	pi.on("session_before_compact", (event, ctx) => {
+		activeCtx = ctx;
+		const now = Date.now();
+		const effectiveReason = compactTriggerSource === "auto" ? "auto" : event.reason;
+		const msgsCount = event.preparation.messagesToSummarize.length + event.preparation.turnPrefixMessages.length;
+		const totalPasses =
+			event.preparation.isSplitTurn &&
+			event.preparation.turnPrefixMessages.length > 0 &&
+			event.preparation.messagesToSummarize.length > 0
+				? 2
+				: 1;
+		compactionLive.active = true;
+		compactionLive.reason = effectiveReason;
+		compactionLive.phase = "preparing";
+		compactionLive.startedAt = now;
+		compactionLive.phaseStartedAt = now;
+		compactionLive.tokensBefore = event.preparation.tokensBefore;
+		compactionLive.keepRecentTokens = event.preparation.settings.keepRecentTokens;
+		compactionLive.messagesCount = msgsCount;
+		compactionLive.passIndex = 1;
+		compactionLive.totalPasses = totalPasses;
+		compactionLive.thinkingChars = 0;
+		compactionLive.summaryChars = 0;
+		compactionLive.currentSection = undefined;
+		compactionLive.maxSeenPercent = 5;
+		mountCompactionWidget(ctx);
+		const label =
+			effectiveReason === "auto"
+				? "Auto-compact"
+				: effectiveReason === "manual"
+					? "/compact"
+					: `Auto-${effectiveReason}`;
+		recordWorklog(
+			"COMPACT",
+			`[COMPACT] ${label} started (~${formatCompactCount(event.preparation.tokensBefore)} tok, ${msgsCount} msgs) — keeping newest ~${formatCompactCount(event.preparation.settings.keepRecentTokens)} verbatim; KV prefix will reset`,
+		);
+	});
+
+	pi.on("session_compact_progress", (event, ctx) => {
+		activeCtx = ctx;
+		if (!compactionLive.active) {
+			const now = Date.now();
+			compactionLive.active = true;
+			compactionLive.reason = compactTriggerSource === "auto" ? "auto" : event.reason;
+			compactionLive.startedAt = now - event.elapsedMs;
+			compactionLive.phaseStartedAt = now;
+			compactionLive.maxSeenPercent = 5;
+			mountCompactionWidget(ctx);
+		}
+		if (compactionLive.phase !== event.phase || compactionLive.passIndex !== event.passIndex) {
+			compactionLive.phaseStartedAt = Date.now();
+		}
+		compactionLive.phase = event.phase;
+		compactionLive.tokensBefore = event.tokensBefore;
+		compactionLive.keepRecentTokens = event.keepRecentTokens;
+		compactionLive.messagesCount = event.messagesCount;
+		compactionLive.passIndex = event.passIndex;
+		compactionLive.totalPasses = event.totalPasses;
+		compactionLive.thinkingChars = event.thinkingChars;
+		compactionLive.summaryChars = event.summaryChars;
+		if (event.currentSection) {
+			compactionLive.currentSection = event.currentSection;
+		}
+		requestRenderRef?.();
+	});
+
+	pi.on("session_compact", (event, ctx) => {
+		activeCtx = ctx;
+		const now = Date.now();
+		const durationMs = compactionLive.startedAt > 0 ? Math.max(0, now - compactionLive.startedAt) : undefined;
+		const reason = compactTriggerSource === "auto" ? "auto" : event.reason;
+		const tokensBefore = event.compactionEntry.tokensBefore;
+		clearCompactionWidget(ctx);
+		autoCompactInFlight = false;
+		compactTriggerSource = undefined;
+		cachedTotals = undefined;
+
+		// Estimate post-compaction token size immediately (summary + kept entries from firstKeptEntryId onward)
+		let tokensAfter = estimateTextTokens(event.compactionEntry.summary);
+		const branch = ctx.sessionManager.getBranch();
+		const keptIdx = branch.findIndex((e) => e.id === event.compactionEntry.firstKeptEntryId);
+		if (keptIdx >= 0) {
+			for (let i = keptIdx; i < branch.length; i++) {
+				if (branch[i].id === event.compactionEntry.id) continue;
+				const extracted = extractEntryText(branch[i]);
+				if (extracted) tokensAfter += estimateTextTokens(extracted.text);
+			}
+		}
+		const ctxWindow = ctx.getContextUsage()?.contextWindow ?? ctx.model?.contextWindow ?? 0;
+		if (ctxWindow > 0) {
+			lastPostCompactPercent = (tokensAfter / ctxWindow) * 100;
+		}
+		lastCompaction = {
+			timestampMs: now,
+			reason,
+			tokensBefore,
+			tokensAfter,
+			durationMs,
+		};
+		const pctSaved =
+			tokensBefore > 0 ? Math.max(0, Math.round(((tokensBefore - tokensAfter) / tokensBefore) * 100)) : 0;
+		const durStr = durationMs !== undefined ? ` in ${formatDurationCompact(durationMs)}` : "";
+		recordWorklog(
+			"COMPACT",
+			`[COMPACT] Condensed ${formatCompactCount(tokensBefore)} → ~${formatCompactCount(tokensAfter)} tok (-${pctSaved}%${durStr}) — next turn re-prefills compact prefix, then KV hits resume`,
+		);
+		requestRenderRef?.();
+	});
+
+	pi.on("session_compact_failed", (event, ctx) => {
+		activeCtx = ctx;
+		clearCompactionWidget(ctx);
+		autoCompactInFlight = false;
+		compactTriggerSource = undefined;
+		recordWorklog(
+			"COMPACT",
+			event.aborted
+				? "[COMPACT] Compaction cancelled — original context & KV prefix kept intact"
+				: `[COMPACT] Compaction failed (${event.errorMessage ?? "unknown error"}) — original context kept intact`,
+		);
+		requestRenderRef?.();
+	});
+
+	// Per-turn thinking effort prefix: `@low `, `@med `, `@high `, `@xhigh `, `@off `
+	pi.on("input", (event, ctx) => {
+		activeCtx = ctx;
+		if (toastWidgetMounted && event.source !== "extension") {
+			clearToastWidget(ctx);
+		}
+		if (event.source === "extension") return { action: "continue" };
+		const parsed = parseThinkingPrefix(event.text);
+		if (!parsed) return { action: "continue" };
+
+		if (ctx.model?.reasoning) {
+			const previous = telemetry.restoreThinkingLevel ?? pi.getThinkingLevel();
+			telemetry.restoreThinkingLevel = previous;
+			telemetry.overrideThinkingLevel = parsed.level;
+			setThinkingLevelInternal(parsed.level);
+			recordWorklog("EFFORT", `1-turn override: @${parsed.level} (will restore ${previous})`);
+			if (ctx.hasUI) {
+				ctx.ui.notify(`⚡ 1-turn thinking: ${parsed.level} (will restore ${previous})`, "info");
+			}
+			requestRenderRef?.();
+		}
+		return { action: "transform", text: parsed.text };
+	});
+
+	pi.on("before_provider_request", (_event, ctx) => {
+		activeCtx = ctx;
+		telemetry.phase = "prefill";
+		telemetry.requestStartedAt = Date.now();
+		telemetry.firstTokenAt = undefined;
+		telemetry.thinkingStartedAt = undefined;
+		telemetry.lastDeltaAt = 0;
+		telemetry.streamedChars = 0;
+		telemetry.thinkingChars = 0;
+		telemetry.visibleChars = 0;
+		telemetry.thinkingBuffer = "";
+		telemetry.lpEntropySum = 0;
+		telemetry.lpTop1Sum = 0;
+		telemetry.lpCount = 0;
+		telemetry.lpHighConf = 0;
+		telemetry.lpUncertain = 0;
+		telemetry.pendingTimings = undefined;
+		telemetry.loopAlert = undefined;
+		telemetry.stallAlert = undefined;
+		lastLoopCheckChars = 0;
+		turnPhaseLoggedThink = false;
+		turnPhaseLoggedStream = false;
+		lastLoggedLiveSlotKey = undefined;
+		recordWorklog(
+			"PREFILL",
+			"[PREFILL] GPU is encoding your prompt in parallel across Tensor Cores & checking the KV prefix cache",
+		);
+		clearToastWidget(ctx);
+		clearAlertWidget(ctx);
+		clearThinkingWidget(ctx);
+		startTickTimer(ctx);
+		requestRenderRef?.();
+	});
+
+	// O(1) capture of local-engine `timings` (mengine / llama.cpp / vLLM) and optional `logprobs` entropy from raw SSE chunks
+	pi.on("provider_stream_event", (event) => {
+		const raw = event.data;
+		if (!raw || typeof raw !== "object") return;
+		const rec = raw as Record<string, unknown>;
+		if (rec.timings !== undefined) {
+			const parsed = parseProviderTimings(rec.timings);
+			if (parsed) {
+				telemetry.pendingTimings = parsed;
+			}
+		}
+		const choices = rec.choices;
+		if (Array.isArray(choices) && choices.length > 0) {
+			const first = choices[0] as Record<string, unknown> | undefined;
+			const lpObj = first?.logprobs as Record<string, unknown> | undefined;
+			const content = lpObj?.content;
+			if (Array.isArray(content)) {
+				for (const item of content) {
+					if (!item || typeof item !== "object") continue;
+					const it = item as Record<string, unknown>;
+					const top = it.top_logprobs;
+					if (Array.isArray(top) && top.length > 0) {
+						const res = computeTokenEntropyFromTopLogprobs(top as TopLogprobEntry[]);
+						if (res) {
+							telemetry.lpEntropySum += res.entropyBits;
+							telemetry.lpTop1Sum += res.top1Prob;
+							telemetry.lpCount += 1;
+							if (res.top1Prob >= 0.9) telemetry.lpHighConf += 1;
+							else if (res.top1Prob < 0.5) telemetry.lpUncertain += 1;
+						}
+					}
+				}
+			}
+		}
+	});
+
+	pi.on("message_update", (event, ctx) => {
+		activeCtx = ctx;
+		const ev = event.assistantMessageEvent;
+		const now = Date.now();
+
+		if (ev.type === "thinking_start" || ev.type === "thinking_delta") {
+			if (telemetry.firstTokenAt === undefined) {
+				telemetry.firstTokenAt = now;
+				telemetry.lastTtftMs = now - telemetry.requestStartedAt;
+			}
+			if (telemetry.thinkingStartedAt === undefined) {
+				telemetry.thinkingStartedAt = now;
+			}
+			telemetry.phase = "thinking";
+			telemetry.lastDeltaAt = now;
+			if (!turnPhaseLoggedThink) {
+				turnPhaseLoggedThink = true;
+				const ttftNote =
+					telemetry.lastTtftMs !== undefined ? ` (TTFT ${formatDurationCompact(telemetry.lastTtftMs)})` : "";
+				recordWorklog("THINK", `[THINK] First reasoning token arrived${ttftNote} — generating private scratchpad`);
+			}
+			if (telemetry.stallAlert) {
+				telemetry.stallAlert = undefined;
+				if (!telemetry.loopAlert) clearAlertWidget(ctx);
+			}
+			if (ev.type === "thinking_delta" && ev.delta) {
+				telemetry.thinkingChars += ev.delta.length;
+				telemetry.streamedChars += ev.delta.length;
+				telemetry.thinkingBuffer = (telemetry.thinkingBuffer + ev.delta).slice(-4000);
+				if (config.ticker) {
+					updateThinkingWidget(ctx);
+				}
+				// Check for reasoning loops every ~240 new chars to keep overhead negligible
+				if (
+					config.watchdog !== "off" &&
+					!telemetry.loopAlert &&
+					telemetry.thinkingChars - lastLoopCheckChars >= 240
+				) {
+					lastLoopCheckChars = telemetry.thinkingChars;
+					const loop = detectReasoningLoop(telemetry.thinkingBuffer);
+					if (loop.detected) {
+						telemetry.loopAlert = `Reasoning loop detected (${loop.reason})`;
+						renderAlertWidget(ctx, telemetry.loopAlert, true);
+						recordWorklog("ALERT", telemetry.loopAlert, { dedupeKey: "loop" });
+						if (config.watchdog === "auto") {
+							ctx.abort();
+							if (ctx.hasUI) {
+								ctx.ui.notify(`⚠ PorkiPi watchdog auto-aborted a reasoning loop (${loop.reason}).`, "warning");
+							}
+						} else if (ctx.hasUI) {
+							ctx.ui.notify(
+								`⚠ PorkiPi watchdog detected a reasoning loop (${loop.reason}). Press Esc to abort or Option+M to force-push.`,
+								"warning",
+							);
+						}
+					}
+				}
+			}
+			requestRenderRef?.();
+		} else if (
+			ev.type === "text_start" ||
+			ev.type === "text_delta" ||
+			ev.type === "toolcall_start" ||
+			ev.type === "toolcall_delta"
+		) {
+			if (telemetry.firstTokenAt === undefined) {
+				telemetry.firstTokenAt = now;
+				telemetry.lastTtftMs = now - telemetry.requestStartedAt;
+			}
+			if (telemetry.phase === "thinking") {
+				clearThinkingWidget(ctx);
+			}
+			telemetry.phase = "streaming";
+			telemetry.lastDeltaAt = now;
+			if (!turnPhaseLoggedStream) {
+				turnPhaseLoggedStream = true;
+				const fromThink =
+					telemetry.thinkingChars > 0
+						? `after ~${formatCompactCount(Math.round(telemetry.thinkingChars / 4))} thinking tok`
+						: telemetry.lastTtftMs !== undefined
+							? `TTFT ${formatDurationCompact(telemetry.lastTtftMs)}`
+							: "direct";
+				recordWorklog(
+					"STREAM",
+					`[STREAM] Streaming visible reply / tool calls (${fromThink}) — appending to KV cache`,
+				);
+			}
+			if (telemetry.stallAlert) {
+				telemetry.stallAlert = undefined;
+				if (!telemetry.loopAlert) clearAlertWidget(ctx);
+			}
+			if ("delta" in ev && typeof ev.delta === "string") {
+				telemetry.streamedChars += ev.delta.length;
+				telemetry.visibleChars += ev.delta.length;
+			}
+			requestRenderRef?.();
+		}
+	});
+
+	pi.on("message_end", (event, ctx) => {
+		activeCtx = ctx;
+		if (event.message.role !== "assistant") return;
+		if (event.message.stopReason !== "aborted" && event.message.stopReason !== "error") {
+			sawCompletedAssistantTurn = true;
+		}
+		const usage = event.message.usage;
+		const timings = telemetry.pendingTimings;
+		telemetry.pendingTimings = undefined;
+		const now = Date.now();
+
+		const promptReused = timings?.promptReused ?? usage?.cacheRead ?? 0;
+		const promptNew = timings?.promptNew ?? usage?.input ?? 0;
+		const cacheWrite = usage?.cacheWrite ?? 0;
+		const promptTotal = promptNew + promptReused + cacheWrite;
+		const kvHitRate = promptTotal > 0 ? (promptReused / promptTotal) * 100 : undefined;
+		if (kvHitRate !== undefined) {
+			telemetry.lastKvHitRate = kvHitRate;
+		}
+
+		const outTokens = timings?.predictedN ?? usage?.output ?? 0;
+		telemetry.lastOutputTokens = outTokens;
+
+		const decodeStart = telemetry.firstTokenAt ?? telemetry.requestStartedAt;
+		const clientDecodeMs = Math.max(50, now - decodeStart);
+		const decodeMs = timings?.predictedMs && timings.predictedMs > 0 ? timings.predictedMs : clientDecodeMs;
+		let decodeTokPerSec: number | undefined;
+		if (timings?.predictedPerSecond && timings.predictedPerSecond > 0) {
+			decodeTokPerSec = timings.predictedPerSecond;
+		} else if (outTokens > 0) {
+			decodeTokPerSec = outTokens / (decodeMs / 1000);
+		} else if (telemetry.streamedChars > 0) {
+			decodeTokPerSec = telemetry.streamedChars / 4 / (decodeMs / 1000);
+		}
+		if (decodeTokPerSec !== undefined && decodeTokPerSec > 0) {
+			telemetry.lastDecodeTokPerSec = decodeTokPerSec;
+		}
+
+		const ttftMs = timings?.ttftMs !== undefined && timings.ttftMs > 0 ? timings.ttftMs : telemetry.lastTtftMs;
+		if (ttftMs !== undefined) {
+			telemetry.lastTtftMs = ttftMs;
+		}
+
+		const prefillMs = timings?.promptMs;
+		let prefillTokPerSec =
+			timings?.promptPerSecond && timings.promptPerSecond > 0
+				? timings.promptPerSecond
+				: promptNew > 0 && prefillMs && prefillMs > 0
+					? promptNew / (prefillMs / 1000)
+					: undefined;
+		if (prefillTokPerSec !== undefined && promptNew >= 64) {
+			telemetry.lastKnownPrefillTokPerSec = prefillTokPerSec;
+		} else if (prefillTokPerSec === undefined && promptNew >= 64 && prefillMs && prefillMs > 0) {
+			prefillTokPerSec = promptNew / (prefillMs / 1000);
+			telemetry.lastKnownPrefillTokPerSec = prefillTokPerSec;
+		}
+
+		const usageReasoning =
+			usage && "reasoning" in usage && typeof (usage as { reasoning?: unknown }).reasoning === "number"
+				? ((usage as { reasoning: number }).reasoning ?? 0)
+				: 0;
+		const estReasoning =
+			timings?.reasoningN !== undefined
+				? timings.reasoningN
+				: usageReasoning > 0
+					? usageReasoning
+					: telemetry.thinkingChars > 0
+						? Math.min(
+								outTokens || Math.round(telemetry.thinkingChars / 4),
+								Math.round(telemetry.thinkingChars / 4),
+							)
+						: 0;
+		const predictedTokens = outTokens > 0 ? outTokens : Math.round(telemetry.streamedChars / 4);
+		const answerTokens = Math.max(0, predictedTokens - estReasoning);
+
+		const dflashRounds = timings?.dflashRounds;
+		const dflashDrafted = timings?.dflashDrafted;
+		const dflashAccepted = timings?.dflashAccepted;
+		const dflashTokPerRound =
+			dflashRounds !== undefined && dflashRounds > 0
+				? ((dflashAccepted ?? 0) + dflashRounds) / dflashRounds
+				: undefined;
+		const meanDraftDepth =
+			dflashRounds !== undefined && dflashRounds > 0 && dflashDrafted !== undefined && dflashDrafted > 0
+				? dflashDrafted / dflashRounds
+				: undefined;
+		const dflashAlpha =
+			dflashTokPerRound !== undefined && meanDraftDepth !== undefined
+				? solveSpeculativeAlpha(dflashTokPerRound, meanDraftDepth)
+				: undefined;
+
+		// Only compute BPE chars/tok against REAL provider token counts (avoid circular chars/4 tautology)
+		const hasExactReasoningTokens = timings?.reasoningN !== undefined || usageReasoning > 0;
+		const bpe =
+			outTokens > 0
+				? computeBpeStats(
+						telemetry.thinkingChars,
+						telemetry.visibleChars,
+						outTokens,
+						hasExactReasoningTokens ? estReasoning : 0,
+						hasExactReasoningTokens ? answerTokens : 0,
+					)
+				: {};
+
+		// Token entropy & confidence: prefer exact streamed OpenAI top_logprobs, else PGX mengine live GPU softmax stats
+		let entropySource: TurnMetrics["entropySource"];
+		let meanEntropyBits: number | undefined;
+		let meanRenyi2Bits: number | undefined;
+		let meanTop1Prob: number | undefined;
+		let entropyTokenCount: number | undefined;
+		let highConfPct: number | undefined;
+		let uncertainPct: number | undefined;
+		if (telemetry.lpCount > 0) {
+			entropySource = "logprobs";
+			entropyTokenCount = telemetry.lpCount;
+			meanEntropyBits = telemetry.lpEntropySum / telemetry.lpCount;
+			meanTop1Prob = telemetry.lpTop1Sum / telemetry.lpCount;
+			highConfPct = (telemetry.lpHighConf / telemetry.lpCount) * 100;
+			uncertainPct = (telemetry.lpUncertain / telemetry.lpCount) * 100;
+		} else if (timings?.confN && timings.confN > 0 && timings.meanSurprisalBits !== undefined) {
+			entropySource = "dflash_softmax";
+			entropyTokenCount = timings.confN;
+			meanEntropyBits = timings.meanSurprisalBits;
+			meanRenyi2Bits = timings.meanRenyi2Bits;
+			meanTop1Prob = timings.meanConf;
+			if (timings.highConfN !== undefined) highConfPct = (timings.highConfN / timings.confN) * 100;
+			if (timings.uncertainN !== undefined) uncertainPct = (timings.uncertainN / timings.confN) * 100;
+		}
+
+		const refPrefillTps =
+			telemetry.lastKnownPrefillTokPerSec ??
+			(prefillTokPerSec && prefillTokPerSec >= 100 ? prefillTokPerSec : undefined);
+		const estPrefillSavedMs =
+			promptReused > 0 && refPrefillTps && refPrefillTps > 0 ? (promptReused / refPrefillTps) * 1000 : undefined;
+
+		const ctxUsage = ctx.getContextUsage();
+		if (predictedTokens > 0 || promptTotal > 0) {
+			telemetry.completedTurnCount += 1;
+			telemetry.lastTurn = {
+				modelId: ctx.model ? `${ctx.model.provider}/${ctx.model.id}` : "unknown",
+				promptNew,
+				promptReused,
+				prefillMs,
+				prefillTokPerSec,
+				predictedTokens,
+				reasoningTokens: estReasoning,
+				answerTokens,
+				decodeMs,
+				decodeTokPerSec,
+				ttftMs,
+				prepareMs: timings?.prepareMs,
+				kvHitRate,
+				specRounds: timings?.specRounds,
+				specDrafted: timings?.specDrafted,
+				specAccepted: timings?.specAccepted,
+				dflashRounds,
+				dflashDrafted,
+				dflashAccepted,
+				lookupRounds: timings?.lookupRounds,
+				lookupAccepted: timings?.lookupAccepted,
+				plainSteps: timings?.plainSteps,
+				acceptedPerPosition: timings?.acceptedPerPosition,
+				targetWeightBytes: timings?.targetWeightBytes,
+				dflashWeightBytes: timings?.dflashWeightBytes,
+				kvCacheFormat: timings?.kvCacheFormat,
+				dflashTokPerRound,
+				dflashAlpha,
+				estPrefillSavedMs,
+				thinkingChars: telemetry.thinkingChars,
+				visibleChars: telemetry.visibleChars,
+				bpeCharsPerToken: bpe.charsPerToken,
+				bpeThinkCharsPerToken: bpe.thinkCharsPerToken,
+				bpeAnswerCharsPerToken: bpe.answerCharsPerToken,
+				entropySource,
+				meanEntropyBits,
+				meanRenyi2Bits,
+				meanTop1Prob,
+				entropyTokenCount,
+				highConfPct,
+				uncertainPct,
+				contextTokens: ctxUsage?.tokens ?? undefined,
+				contextWindow: ctxUsage?.contextWindow ?? ctx.model?.contextWindow,
+			};
+			recordWorklog("TURN", formatTurnSummaryLine(telemetry.lastTurn), { turnMetrics: telemetry.lastTurn });
+			const takeaway = buildLearningMicroInsight(telemetry.lastTurn, telemetry.completedTurnCount);
+			recordWorklog("LEARN", takeaway);
+		}
+
+		clearThinkingWidget(ctx);
+		requestRenderRef?.();
+	});
+
+	pi.on("tool_execution_start", (event, ctx) => {
+		activeCtx = ctx;
+		const now = Date.now();
+		telemetry.phase = "tool";
+		telemetry.activeToolName = event.toolName;
+		telemetry.toolStartedAt = now;
+
+		const rawArgs = (event.args ?? {}) as Record<string, unknown>;
+		let commandSummary = "";
+		let targetDir: string | undefined;
+		let timeoutSec: number | undefined;
+		let bufferedByPipe: string | undefined;
+		if (event.toolName === "bash" && typeof rawArgs.command === "string") {
+			const meta = inspectBashCommandMeta(rawArgs.command);
+			commandSummary = meta.summary;
+			targetDir = meta.targetDir;
+			timeoutSec =
+				typeof rawArgs.timeout === "number" && Number.isFinite(rawArgs.timeout) && rawArgs.timeout > 0
+					? Math.round(rawArgs.timeout)
+					: meta.timeoutSec;
+			bufferedByPipe = meta.bufferedByPipe;
+		} else if (event.toolName === "web_fetch" && typeof rawArgs.url === "string") {
+			commandSummary = rawArgs.url;
+		} else if (typeof rawArgs.query === "string") {
+			commandSummary = `"${rawArgs.query}"`;
+		} else if (typeof rawArgs.path === "string") {
+			commandSummary = rawArgs.path;
+		}
+
+		activeTools.set(event.toolCallId, {
+			toolCallId: event.toolCallId,
+			toolName: event.toolName,
+			commandSummary,
+			targetDir,
+			timeoutSec,
+			bufferedByPipe,
+			startedAt: now,
+			lastOutputAt: undefined,
+			outputBytes: 0,
+			outputLines: 0,
+			tailLines: [],
+		});
+
+		recordWorklog(
+			"TOOL",
+			`[TOOL: ${event.toolName}] GPU paused while your Mac executes ${event.toolName}${commandSummary ? ` (${commandSummary.slice(0, 64)})` : ""}; output returns to Prefill next`,
+		);
+		clearThinkingWidget(ctx);
+		clearAlertWidget(ctx);
+		mountToolWidget(ctx);
+		if (event.toolName === "bash") {
+			startToolProbeTimer();
+		}
+		startTickTimer(ctx);
+		requestRenderRef?.();
+	});
+
+	pi.on("tool_execution_update", (event, ctx) => {
+		activeCtx = ctx;
+		const item = activeTools.get(event.toolCallId);
+		if (!item) return;
+		const partial = event.partialResult as { content?: Array<{ type?: string; text?: string }> } | undefined;
+		if (!partial || !Array.isArray(partial.content)) return;
+		let text = "";
+		for (const block of partial.content) {
+			if (block?.type === "text" && typeof block.text === "string") {
+				text += block.text;
+			}
+		}
+		if (!text) return;
+		const cleaned = stripAnsiSequences(text).replace(/\r/g, "");
+		item.outputBytes = Buffer.byteLength(cleaned, "utf-8");
+		item.lastOutputAt = Date.now();
+		const lines = cleaned
+			.split("\n")
+			.map((l) => formatLiveToolOutputLine(l))
+			.filter((l) => l.length > 0);
+		item.outputLines = lines.length;
+		item.tailLines = lines.slice(-2);
+		toolWidgetRenderRef?.();
+		requestRenderRef?.();
+	});
+
+	pi.on("tool_execution_end", (event, ctx) => {
+		activeCtx = ctx;
+		const finished = activeTools.get(event.toolCallId);
+		const startedAt = finished?.startedAt ?? telemetry.toolStartedAt;
+		const elapsed = startedAt ? formatDurationCompact(Date.now() - startedAt) : undefined;
+		const toolLabel = event.toolName ?? finished?.toolName ?? telemetry.activeToolName ?? "tool";
+		recordWorklog(
+			"TOOL",
+			`[TOOL: ${toolLabel}] Finished${elapsed ? ` in ${elapsed}` : ""} — feeding result back into Prefill`,
+		);
+		activeTools.delete(event.toolCallId);
+		const remaining = pickPrimaryActiveTool();
+		if (remaining) {
+			telemetry.activeToolName = remaining.toolName;
+			telemetry.toolStartedAt = remaining.startedAt;
+			toolWidgetRenderRef?.();
+		} else {
+			telemetry.activeToolName = undefined;
+			telemetry.toolStartedAt = undefined;
+			clearToolWidget(ctx);
+		}
+		requestRenderRef?.();
+	});
+
+	// Smart tool-result context hygiene (protects PGX prefill & 30B Muse when compaction is off)
+	pi.on("tool_result", (event) => {
+		if (config.trimChars <= 0) return undefined;
+		if (!Array.isArray(event.content) || event.content.length === 0) return undefined;
+
+		let changed = false;
+		const nextContent = event.content.map((block) => {
+			if (block.type !== "text") return block;
+			if (!shouldTrimTool(event.toolName, block.text.length, config.trimChars)) {
+				// Still strip noisy ANSI escape sequences from bash output even when under budget
+				if (event.toolName === "bash") {
+					const trimmedResult = trimToolResultText(block.text, {
+						toolName: event.toolName,
+						toolCallId: event.toolCallId,
+						trimChars: config.trimChars,
+					});
+					if (trimmedResult.trimmed) {
+						changed = true;
+						return { ...block, text: trimmedResult.text };
+					}
+				}
+				return block;
+			}
+			const trimmedResult = trimToolResultText(block.text, {
+				toolName: event.toolName,
+				toolCallId: event.toolCallId,
+				trimChars: config.trimChars,
+			});
+			if (trimmedResult.trimmed) {
+				changed = true;
+				return { ...block, text: trimmedResult.text };
+			}
+			return block;
+		});
+
+		if (!changed) return undefined;
+		return { content: nextContent };
+	});
+
+	pi.on("turn_end", (event, ctx) => {
+		activeCtx = ctx;
+		// During long autonomous tool loops, pause cleanly after tool results finish if we crossed the HUD auto-compact %
+		// so we compact immediately without sending a stray LLM request, then auto-resume work in agent_settled.
+		if (
+			config.autoCompactPercent <= 0 ||
+			autoCompactInFlight ||
+			pendingMidTaskAutoCompact ||
+			event.toolResults.length === 0
+		) {
+			return;
+		}
+		const usage = ctx.getContextUsage();
+		const ctxWindow = usage?.contextWindow ?? ctx.model?.contextWindow ?? 0;
+		if (
+			shouldTriggerAutoCompact({
+				autoCompactPercent: config.autoCompactPercent,
+				contextPercent: usage?.percent,
+				contextTokens: usage?.tokens,
+				contextWindow: ctxWindow,
+				sawCompletedAssistantTurn: true,
+				isIdle: true,
+				hasPendingMessages: ctx.hasPendingMessages(),
+				inFlight: autoCompactInFlight,
+				lastPostCompactPercent,
+			})
+		) {
+			pendingMidTaskAutoCompact = true;
+			ctx.abort();
+		}
+	});
+
+	pi.on("agent_settled", (_event, ctx) => {
+		activeCtx = ctx;
+		resetTurnTelemetry(ctx);
+		if (telemetry.restoreThinkingLevel !== undefined) {
+			const toRestore = telemetry.restoreThinkingLevel;
+			telemetry.restoreThinkingLevel = undefined;
+			telemetry.overrideThinkingLevel = undefined;
+			setThinkingLevelInternal(toRestore);
+			requestRenderRef?.();
+		}
+
+		const resumeAfterCompact = pendingMidTaskAutoCompact;
+		pendingMidTaskAutoCompact = false;
+		const hadCompletedTurn = sawCompletedAssistantTurn || resumeAfterCompact;
+		sawCompletedAssistantTurn = false;
+		const usage = ctx.getContextUsage();
+		const ctxWindow = usage?.contextWindow ?? ctx.model?.contextWindow ?? 0;
+		if (
+			shouldTriggerAutoCompact({
+				autoCompactPercent: config.autoCompactPercent,
+				contextPercent: usage?.percent,
+				contextTokens: usage?.tokens,
+				contextWindow: ctxWindow,
+				sawCompletedAssistantTurn: hadCompletedTurn,
+				isIdle: ctx.isIdle(),
+				hasPendingMessages: ctx.hasPendingMessages(),
+				inFlight: autoCompactInFlight,
+				lastPostCompactPercent,
+			})
+		) {
+			const ctxTokens = usage?.tokens ?? 0;
+			const pct = usage?.percent ?? (ctxWindow > 0 ? (ctxTokens / ctxWindow) * 100 : 0);
+			autoCompactInFlight = true;
+			compactTriggerSource = "auto";
+			if (ctx.hasUI) {
+				ctx.ui.notify(
+					`Auto-compacting context at ${pct.toFixed(0)}% (${formatTokens(ctxTokens)}/${formatTokens(ctxWindow)} · target ${config.autoCompactPercent}%)${resumeAfterCompact ? " — will resume automatically" : ""} (Esc cancels)`,
+					"info",
+				);
+			}
+			ctx.compact({
+				onComplete: (result) => {
+					autoCompactInFlight = false;
+					compactTriggerSource = undefined;
+					if (result.estimatedTokensAfter !== undefined) {
+						if (lastCompaction) {
+							lastCompaction.tokensAfter = result.estimatedTokensAfter;
+						}
+						if (ctxWindow > 0) {
+							lastPostCompactPercent = (result.estimatedTokensAfter / ctxWindow) * 100;
+						}
+					}
+					requestRenderRef?.();
+					if (resumeAfterCompact && ctx.isIdle() && !ctx.hasPendingMessages()) {
+						if (ctx.hasUI) {
+							ctx.ui.notify("Auto-compaction complete — resuming in-progress task...", "info");
+						}
+						pi.sendUserMessage(
+							`Context was automatically compacted at ${config.autoCompactPercent}%. Continue the in-progress task from where you left off.`,
+						);
+					}
+				},
+				onError: () => {
+					autoCompactInFlight = false;
+					compactTriggerSource = undefined;
+					clearCompactionWidget(ctx);
+				},
+			});
+		}
+	});
+
+	// ── PorkiCoder Matrix Tool Renderers (Web Fetch & Brave Search) ──────────
+
+	pi.registerToolRenderer((toolName, next) => {
+		const isWebFetch = toolName === "web_fetch";
+		const isBraveWeb = toolName === "mcp__brave_search__brave_web_search" || toolName === "brave_web_search";
+		const isBraveNews = toolName === "mcp__brave_search__brave_news_search" || toolName === "brave_news_search";
+		if (!isWebFetch && !isBraveWeb && !isBraveNews) {
+			return next();
+		}
+
+		const extractText = (content: Array<{ type: string; text?: string }>): string =>
+			content
+				.filter((b): b is { type: "text"; text: string } => b.type === "text" && typeof b.text === "string")
+				.map((b) => b.text)
+				.join("\n");
+
+		if (isWebFetch) {
+			return {
+				renderCall(args, thm) {
+					const a = (args ?? {}) as Record<string, unknown>;
+					const rawUrl = typeof a.url === "string" ? a.url : "";
+					const label = thm.bold(thm.fg("accent", "WEB FETCH")) + thm.fg("borderMuted", " // ");
+					const target = rawUrl ? thm.fg("mdLink", rawUrl) : thm.fg("dim", "…");
+					return new Text(`${label}${target}`, 0, 0);
+				},
+				renderResult(result, options, thm, context) {
+					if (options.isPartial) {
+						return new Text(thm.fg("dim", "fetching…"), 0, 0);
+					}
+					const text = extractText(result.content);
+					const details = (result.details ?? {}) as Record<string, unknown>;
+					const status = typeof details.status === "number" ? details.status : undefined;
+					const totalChars = typeof details.totalChars === "number" ? details.totalChars : text.length;
+					const statusBadge = context.isError
+						? thm.bold(thm.fg("error", status !== undefined ? `HTTP ${status} ERROR` : "ERROR"))
+						: status !== undefined
+							? status >= 200 && status < 400
+								? thm.fg("accent", `HTTP ${status}`)
+								: thm.fg("error", `HTTP ${status}`)
+							: thm.fg("muted", "done");
+					const dur =
+						context.durationMs !== undefined
+							? `${thm.fg("borderMuted", " · ")}${thm.fg("dim", formatDurationCompact(context.durationMs))}`
+							: "";
+					const summary = `${statusBadge}${thm.fg("borderMuted", " · ")}${thm.fg("dim", `${totalChars.toLocaleString()} chars`)}${dur}${options.expanded ? "" : thm.fg("dim", " (Ctrl+O expand)")}`;
+					if (!options.expanded) {
+						const previewLines = text
+							.split("\n")
+							.map((l) => l.trim())
+							.filter(
+								(l) => l && !l.startsWith("URL:") && !l.startsWith("Status:") && !l.startsWith("Content-Type:"),
+							)
+							.slice(0, 3)
+							.map((l) => thm.fg(context.isError ? "error" : "toolOutput", l.slice(0, 140)));
+						return new Text([summary, ...previewLines].join("\n"), 0, 0);
+					}
+					return new Text(`${summary}\n\n${thm.fg(context.isError ? "error" : "toolOutput", text)}`, 0, 0);
+				},
+			};
+		}
+
+		// Brave Web / News Search renderer
+		const badgeTitle = isBraveNews ? "BRAVE NEWS" : "BRAVE SEARCH";
+		return {
+			renderCall(args, thm) {
+				const a = (args ?? {}) as Record<string, unknown>;
+				const query = typeof a.query === "string" ? a.query : "";
+				const count = typeof a.count === "number" ? ` · ${a.count} results` : "";
+				const line =
+					thm.bold(thm.fg("accent", badgeTitle)) +
+					thm.fg("borderMuted", " // ") +
+					thm.fg("mdLink", query ? `"${query}"` : "…") +
+					thm.fg("dim", count);
+				return new Text(line, 0, 0);
+			},
+			renderResult(result, options, thm, context) {
+				if (options.isPartial) {
+					return new Text(thm.fg("dim", "searching…"), 0, 0);
+				}
+				const text = extractText(result.content);
+				const nonEmpty = text
+					.split("\n")
+					.map((l) => l.trim())
+					.filter(Boolean);
+				const titleLines = nonEmpty
+					.filter((l) => /^title:/i.test(l) || /^url:/i.test(l) || /^https?:\/\//i.test(l))
+					.slice(0, 6);
+				const leadBadge = context.isError
+					? thm.bold(thm.fg("error", "ERROR"))
+					: thm.fg("accent", `${nonEmpty.length} lines`);
+				const dur =
+					context.durationMs !== undefined
+						? `${thm.fg("borderMuted", " · ")}${thm.fg("dim", formatDurationCompact(context.durationMs))}`
+						: "";
+				const header =
+					leadBadge +
+					thm.fg("borderMuted", " · ") +
+					thm.fg("dim", `${text.length.toLocaleString()} chars`) +
+					dur +
+					(options.expanded ? "" : thm.fg("dim", " (Ctrl+O expand)"));
+				if (!options.expanded) {
+					const preview = (titleLines.length > 0 ? titleLines : nonEmpty.slice(0, 4)).map((l) =>
+						thm.fg(context.isError ? "error" : "toolOutput", l.slice(0, 140)),
+					);
+					return new Text([header, ...preview].join("\n"), 0, 0);
+				}
+				return new Text(`${header}\n\n${thm.fg(context.isError ? "error" : "toolOutput", text)}`, 0, 0);
+			},
+		};
+	});
+
+	// ── Commands: /porkipi and /prune ─────────────────────────────────────────
+
+	pi.registerCommand("porkipi", {
+		description: "Configure PorkiPi HUD, thinking ticker, watchdog, and tool-output trim",
+		getArgumentCompletions(prefix: string): AutocompleteItem[] | null {
+			const candidates: AutocompleteItem[] = [
+				{
+					value: "stats",
+					label: "stats",
+					description: "Show last turn PGX speed, DFlash, TTFT, and KV cache stats",
+				},
+				{ value: "hud on", label: "hud on", description: "Enable PorkiCoder Matrix telemetry footer" },
+				{ value: "hud off", label: "hud off", description: "Restore built-in Pi footer" },
+				{
+					value: "learn on",
+					label: "learn on",
+					description: "Show live 1-line educational LLM micro-insight in footer",
+				},
+				{ value: "learn off", label: "learn off", description: "Hide educational micro-insight line in footer" },
+				{ value: "ticker on", label: "ticker on", description: "Show 3-line rolling live thinking ticker" },
+				{ value: "ticker off", label: "ticker off", description: "Hide rolling live thinking ticker" },
+				{ value: "watchdog warn", label: "watchdog warn", description: "Warn on reasoning loops or 30s stalls" },
+				{ value: "watchdog auto", label: "watchdog auto", description: "Auto-abort detected reasoning loops" },
+				{ value: "watchdog off", label: "watchdog off", description: "Disable reasoning-loop & stall watchdog" },
+				{
+					value: "trim 16000",
+					label: "trim 16000",
+					description: "Trim noisy tool output over 16k chars (with disk spill)",
+				},
+				{ value: "trim off", label: "trim off", description: "Disable automatic tool-output trimming" },
+				{
+					value: "compact 50",
+					label: "compact 50",
+					description: "Auto-compact context at 50% of HUD bar (default)",
+				},
+				{ value: "compact 65", label: "compact 65", description: "Auto-compact context at 65% of HUD bar" },
+				{ value: "compact off", label: "compact off", description: "Disable automatic percentage compaction" },
+			];
+			const q = prefix.trim().toLowerCase();
+			const filtered = q ? candidates.filter((c) => c.value.toLowerCase().includes(q)) : candidates;
+			return filtered.length > 0 ? filtered : null;
+		},
+		handler: async (args, ctx) => {
+			activeCtx = ctx;
+			const parts = args.trim().split(/\s+/).filter(Boolean);
+			const sub = parts[0]?.toLowerCase();
+			const val = parts[1]?.toLowerCase();
+
+			if (!sub || sub === "status") {
+				const active = pi.getActiveTools();
+				const hasWebFetch = active.includes("web_fetch");
+				const hasBrave = active.some((t) => t.includes("brave"));
+				const wlStats = getWorklogStore().getStorageStats();
+				ctx.ui.notify(
+					`PORKIPI // hud=${config.hud ? "on" : "off"} · learn=${config.learn ? "on" : "off"} · ticker=${config.ticker ? "on" : "off"} · watchdog=${config.watchdog} · trim=${config.trimChars > 0 ? `${config.trimChars}c` : "off"} · compact=${config.autoCompactPercent > 0 ? `${config.autoCompactPercent}%` : "off"} · worklog=${formatBytesCompact(wlStats.totalBytes)} (${wlStats.archiveCount}/${WORKLOG_MAX_ARCHIVES} gz) · web_fetch=${hasWebFetch ? "on" : "off"} · brave=${hasBrave ? "on" : "off"} · ForcePush=Option+M`,
+					"info",
+				);
+				return;
+			}
+
+			if (sub === "stats") {
+				const usage = ctx.getContextUsage();
+				const lt = telemetry.lastTurn;
+				const tps = telemetry.lastDecodeTokPerSec ? `${telemetry.lastDecodeTokPerSec.toFixed(1)} tok/s` : "n/a";
+				const dflash = lt?.dflashTokPerRound
+					? ` · DFlash=${lt.dflashTokPerRound.toFixed(2)}x${lt.dflashAlpha !== undefined ? `(α=${Math.round(lt.dflashAlpha * 100)}%)` : ""}`
+					: "";
+				const arch = lt
+					? resolveModelArchSpec(lt.modelId, {
+							targetWeightBytes: lt.targetWeightBytes,
+							dflashWeightBytes: lt.dflashWeightBytes,
+							kvCacheFormat: lt.kvCacheFormat,
+						})
+					: undefined;
+				const roof = lt && arch ? computeRooflineStats(lt, arch) : undefined;
+				const bw =
+					roof && arch
+						? roof.impliedMinSpecMultiplier !== undefined
+							? ` · Spec≥${roof.impliedMinSpecMultiplier.toFixed(1)}x (${formatMemBytes(roof.kvStats.kvTotalBytes)} KV)`
+							: ` · BW=${roof.achievedBandwidthGBs.toFixed(0)}/${arch.hwPeakBandwidthGBs}GB/s (${formatMemBytes(roof.kvStats.kvTotalBytes)} KV)`
+						: "";
+				const pp = lt?.prefillTokPerSec ? ` · prefill=${formatCompactCount(lt.prefillTokPerSec)} tok/s` : "";
+				const ttft = telemetry.lastTtftMs !== undefined ? formatDurationCompact(telemetry.lastTtftMs) : "n/a";
+				const kv = telemetry.lastKvHitRate !== undefined ? `${telemetry.lastKvHitRate.toFixed(1)}%` : "n/a";
+				const bpe = lt?.bpeCharsPerToken ? ` · BPE=${lt.bpeCharsPerToken.toFixed(2)} ch/tok` : "";
+				const ent = lt?.meanEntropyBits !== undefined ? ` · ent=${lt.meanEntropyBits.toFixed(2)}b` : "";
+				const think =
+					lt && lt.reasoningTokens > 0 && lt.predictedTokens > 0
+						? ` · think=${Math.round((lt.reasoningTokens / lt.predictedTokens) * 100)}%`
+						: "";
+				const ctxStr =
+					usage?.tokens != null
+						? `${formatTokens(usage.tokens)}/${formatTokens(usage.contextWindow)} (${(usage.percent ?? 0).toFixed(1)}%)`
+						: "n/a";
+				ctx.ui.notify(
+					`PGX Telemetry // model=${ctx.model?.id ?? "none"} · decode=${tps}${dflash}${bw}${pp} · TTFT=${ttft} · KV=${kv}${bpe}${ent}${think} · ctx=${ctxStr} (/explain math)`,
+					"info",
+				);
+				return;
+			}
+
+			if (sub === "hud" && (val === "on" || val === "off")) {
+				config.hud = val === "on";
+				savePorkiPiConfig(config);
+				installPorkiFooter(ctx);
+				ctx.ui.notify(`PorkiPi Matrix HUD footer: ${val}`, "info");
+				return;
+			}
+
+			if (sub === "learn" && (val === "on" || val === "off")) {
+				config.learn = val === "on";
+				savePorkiPiConfig(config);
+				requestRenderRef?.();
+				ctx.ui.notify(`PorkiPi live LLM learning trace: ${val}`, "info");
+				return;
+			}
+
+			if (sub === "ticker" && (val === "on" || val === "off")) {
+				config.ticker = val === "on";
+				savePorkiPiConfig(config);
+				if (!config.ticker) clearThinkingWidget(ctx);
+				ctx.ui.notify(`PorkiPi rolling thinking ticker: ${val}`, "info");
+				return;
+			}
+
+			if (sub === "watchdog" && (val === "warn" || val === "auto" || val === "off")) {
+				config.watchdog = val as WatchdogMode;
+				savePorkiPiConfig(config);
+				if (val === "off") clearAlertWidget(ctx);
+				ctx.ui.notify(`PorkiPi reasoning-loop watchdog: ${val}`, "info");
+				requestRenderRef?.();
+				return;
+			}
+
+			if (sub === "trim") {
+				if (val === "off" || val === "0") {
+					config.trimChars = 0;
+					savePorkiPiConfig(config);
+					ctx.ui.notify("PorkiPi tool-output trim disabled.", "info");
+					return;
+				}
+				const n = Number(val);
+				if (Number.isFinite(n) && n >= 2000) {
+					config.trimChars = Math.floor(n);
+					savePorkiPiConfig(config);
+					ctx.ui.notify(
+						`PorkiPi tool-output trim threshold set to ${config.trimChars.toLocaleString()} chars.`,
+						"info",
+					);
+					return;
+				}
+				ctx.ui.notify("Usage: /porkipi trim <chars>=2000 | off", "warning");
+				return;
+			}
+
+			if (sub === "compact") {
+				if (val === "off" || val === "0") {
+					config.autoCompactPercent = 0;
+					savePorkiPiConfig(config);
+					requestRenderRef?.();
+					ctx.ui.notify("PorkiPi auto-compaction disabled (manual /compact still works anytime).", "info");
+					return;
+				}
+				const n = Number(val?.replace(/%$/, ""));
+				if (Number.isFinite(n) && n >= 20 && n <= 95) {
+					config.autoCompactPercent = Math.round(n);
+					savePorkiPiConfig(config);
+					requestRenderRef?.();
+					ctx.ui.notify(
+						`PorkiPi auto-compaction set to ${config.autoCompactPercent}% of the HUD context bar.`,
+						"info",
+					);
+					return;
+				}
+				ctx.ui.notify("Usage: /porkipi compact <20-95 | off>", "warning");
+				return;
+			}
+
+			ctx.ui.notify(
+				"Usage: /porkipi [stats | hud on|off | learn on|off | ticker on|off | watchdog warn|auto|off | trim <chars>|off | compact <20-95>|off]",
+				"info",
+			);
+		},
+	});
+
+	type WorklogFilter = "all" | "learn" | "phases";
+	type WorklogScope = "session" | "recent" | "daily";
+	const openExplainOverlay = async (
+		args: string,
+		ctx: ExtensionCommandContext,
+		opts?: { defaultTab?: ExplainTabId; initialFilter?: WorklogFilter; initialScope?: WorklogScope },
+	) => {
+		activeCtx = ctx;
+		const parts = args.trim().split(/\s+/).filter(Boolean);
+		const firstArg = (parts[0] ?? "").toLowerCase();
+		const restArg = parts.slice(1).join(" ").trim();
+
+		if (opts?.defaultTab === "worklog" && firstArg === "clear") {
+			worklog.length = 0;
+			ctx.ui.notify("Cleared current session in-memory worklog view (persisted history kept safe on disk).", "info");
+			return;
+		}
+		if (opts?.defaultTab === "worklog" && firstArg === "export") {
+			try {
+				const store = getWorklogStore();
+				const entriesToExport =
+					worklog.length > 0
+						? worklog
+						: store.loadRecentRecords(400).map((r) => ({ timestampMs: r.ts, kind: r.k, text: r.t }));
+				const savedPath = store.exportMarkdown("PorkiPi Worklog Snapshot", entriesToExport, restArg || undefined);
+				ctx.ui.notify(`Exported ${entriesToExport.length} worklog events to ${savedPath}`, "info");
+			} catch (error) {
+				ctx.ui.notify(
+					`Worklog export failed: ${error instanceof Error ? error.message : String(error)}`,
+					"warning",
+				);
+			}
+			return;
+		}
+
+		const isWorklogSubArg =
+			!firstArg ||
+			firstArg === "all" ||
+			firstArg === "learn" ||
+			firstArg === "phases" ||
+			firstArg === "recent" ||
+			firstArg === "daily" ||
+			firstArg === "session";
+		const initialTab: ExplainTabId = isWorklogSubArg
+			? (opts?.defaultTab ?? "worklog")
+			: resolveExplainTabId(firstArg || opts?.defaultTab);
+
+		let filter: WorklogFilter =
+			opts?.initialFilter ?? (firstArg === "learn" ? "learn" : firstArg === "phases" ? "phases" : "all");
+		let scope: WorklogScope =
+			opts?.initialScope ?? (firstArg === "recent" ? "recent" : firstArg === "daily" ? "daily" : "session");
+
+		const buildCompactExplainInfo = (): CompactionExplainInfo => {
+			const liveUsage = ctx.getContextUsage();
+			return {
+				autoCompactPercent: config.autoCompactPercent,
+				keepRecentTokens: compactionLive.keepRecentTokens,
+				contextTokens: liveUsage?.tokens ?? telemetry.lastTurn?.contextTokens,
+				contextWindow: liveUsage?.contextWindow ?? telemetry.lastTurn?.contextWindow ?? ctx.model?.contextWindow,
+				lastCompaction,
+			};
+		};
+
+		if (!ctx.hasUI) {
+			if (initialTab === "worklog") {
+				const dump = worklog.map((e) => `${formatWorklogTime(e.timestampMs)} [${e.kind}] ${e.text}`).join("\n");
+				ctx.ui.notify(dump || "Worklog is empty.", "info");
+				return;
+			}
+			const view = buildExplainTabContent(initialTab, telemetry.lastTurn, buildCompactExplainInfo());
+			ctx.ui.notify(`${view.title}\n${view.lines.join("\n")}`, "info");
+			return;
+		}
+
+		const store = getWorklogStore();
+		let cachedVersion = -1;
+		let diskStats = store.getStorageStats();
+		let cachedRecent: WorklogEntry[] | undefined;
+		let cachedDaily: DailyWorklogRollup[] | undefined;
+		let exportBanner: string | undefined;
+
+		const syncCachesIfNeeded = () => {
+			if (cachedVersion !== worklogVersion) {
+				cachedVersion = worklogVersion;
+				diskStats = store.getStorageStats();
+				cachedRecent = undefined;
+				cachedDaily = undefined;
+			}
+		};
+
+		const getScopedEntries = (): WorklogEntry[] => {
+			syncCachesIfNeeded();
+			if (scope === "recent") {
+				cachedRecent ??= store.loadRecentRecords(400).map((r) => ({ timestampMs: r.ts, kind: r.k, text: r.t }));
+				return cachedRecent;
+			}
+			return worklog;
+		};
+
+		// Read live telemetry + context window on every render so /explain stays live even if kept open!
+		const getLiveSnapshot = (): TurnMetrics | undefined => {
+			if (!telemetry.lastTurn) return undefined;
+			const liveUsage = ctx.getContextUsage();
+			return {
+				...telemetry.lastTurn,
+				contextTokens: liveUsage?.tokens ?? telemetry.lastTurn.contextTokens,
+				contextWindow: liveUsage?.contextWindow ?? telemetry.lastTurn.contextWindow ?? ctx.model?.contextWindow,
+			};
+		};
+
+		let tabIdx = Math.max(
+			0,
+			EXPLAIN_TABS.findIndex((t) => t.id === initialTab),
+		);
+		// Explicit tail-follow flag: always starts pinned to the latest (bottom) rows and stays pinned
+		// as new events arrive until the user manually scrolls up.
+		let followLatest = true;
+		let scrollTop = 0;
+		let lastMaxScroll = 0;
+
+		const filterEntries = (): WorklogEntry[] => {
+			const base = getScopedEntries();
+			if (filter === "learn") {
+				return base.filter(
+					(e) => e.kind === "LEARN" || e.kind === "TURN" || e.kind === "COMPACT" || e.kind === "ALERT",
+				);
+			}
+			if (filter === "phases") {
+				return base.filter((e) => e.kind !== "LEARN");
+			}
+			return base;
+		};
+
+		await ctx.ui.custom<void>((tui, thm, _kb, done) => {
+			const getViewportRows = () => Math.max(8, Math.min(18, (tui.terminal.rows || 30) - 12));
+
+			const buildDailyRows = (): string[] => {
+				syncCachesIfNeeded();
+				cachedDaily ??= store.loadCombinedDailyRollups();
+				if (cachedDaily.length === 0) {
+					return [
+						thm.fg(
+							"dim",
+							"  No persisted TURN rollups yet — completed turns automatically build daily summaries here.",
+						),
+					];
+				}
+				const header = thm.bold(
+					thm.fg("mdLink", "DATE        TURNS   DEC t/s  DFLASH   KV HIT  THINK%   PROMPT (NEW/CACHED)    OUT"),
+				);
+				const out: string[] = [header];
+				for (const d of cachedDaily) {
+					const avgTps = d.tpsCount > 0 ? (d.tpsSum / d.tpsCount).toFixed(1).padStart(7, " ") : "    n/a";
+					const avgDf =
+						d.dflashCount > 0 ? `${(d.dflashSum / d.dflashCount).toFixed(2)}x`.padStart(6, " ") : "   n/a";
+					const avgKv = d.kvCount > 0 ? `${Math.round(d.kvSum / d.kvCount)}%`.padStart(6, " ") : "   n/a";
+					const thinkPct =
+						d.outputTokens > 0
+							? `${Math.round((d.reasoningTokens / d.outputTokens) * 100)}%`.padStart(6, " ")
+							: "   n/a";
+					const promptCol = `${formatCompactCount(d.promptNew)} / ${formatCompactCount(d.promptReused)}`.padEnd(
+						18,
+						" ",
+					);
+					const outCol = formatCompactCount(d.outputTokens).padStart(6, " ");
+					out.push(
+						`${thm.fg("text", d.date)}  ${String(d.turns).padStart(5, " ")}   ${thm.fg("accent", avgTps)}  ${thm.fg("mdLink", avgDf)}   ${thm.fg("accent", avgKv)}  ${thm.fg("muted", thinkPct)}   ${thm.fg("dim", promptCol)}  ${thm.fg("text", outCol)}`,
+					);
+				}
+				return out;
+			};
+
+			const buildWorklogRows = (width: number): string[] => {
+				if (scope === "daily") return buildDailyRows();
+				const list = filterEntries();
+				if (list.length === 0) {
+					return [
+						thm.fg(
+							"dim",
+							"  No entries yet for this view — send a prompt or press s to switch between Session / Recent / Daily.",
+						),
+					];
+				}
+				const showDate = scope === "recent";
+				const prefixCols = showDate ? 25 : 19; // "MM-DD HH:MM:SS KIND     " vs "HH:MM:SS KIND     "
+				const textWidth = Math.max(20, width - 4 - prefixCols);
+				const kindColor = (k: WorklogKind) => {
+					switch (k) {
+						case "TURN":
+						case "STREAM":
+							return "accent";
+						case "LEARN":
+						case "THINK":
+							return "mdLink";
+						case "PREFILL":
+						case "TOOL":
+						case "COMPACT":
+							return "warning";
+						case "ALERT":
+							return "error";
+						default:
+							return "muted";
+					}
+				};
+
+				const out: string[] = [];
+				for (const entry of list) {
+					const ts = showDate ? formatWorklogDateTime(entry.timestampMs) : formatWorklogTime(entry.timestampMs);
+					const kindPadded = entry.kind.padEnd(8, " ");
+					const wrapped = wrapWorklogText(entry.text, textWidth);
+					for (let i = 0; i < wrapped.length; i++) {
+						if (i === 0) {
+							const tone = kindColor(entry.kind);
+							const bodyTone =
+								entry.kind === "TURN" || entry.kind === "LEARN" || entry.kind === "COMPACT" ? "text" : "muted";
+							out.push(
+								`${thm.fg("dim", ts)} ${thm.bold(thm.fg(tone, kindPadded))} ${thm.fg(bodyTone, wrapped[i])}`,
+							);
+						} else {
+							out.push(`${" ".repeat(prefixCols)}${thm.fg("muted", wrapped[i])}`);
+						}
+					}
+				}
+				return out;
+			};
+
+			const comp: Component & { handleInput(data: string): void } = {
+				handleInput(data: string) {
+					if (
+						matchesKey(data, "escape") ||
+						matchesKey(data, "ctrl+c") ||
+						matchesKey(data, "enter") ||
+						data === "q" ||
+						data === "Q"
+					) {
+						done(undefined);
+						return;
+					}
+					if (matchesKey(data, "right") || matchesKey(data, "tab") || data === "l") {
+						tabIdx = (tabIdx + 1) % EXPLAIN_TABS.length;
+						if (EXPLAIN_TABS[tabIdx]?.id === "worklog") followLatest = true;
+						tui.requestRender();
+						return;
+					}
+					if (matchesKey(data, "left") || matchesKey(data, "shift+tab") || data === "h") {
+						tabIdx = (tabIdx - 1 + EXPLAIN_TABS.length) % EXPLAIN_TABS.length;
+						if (EXPLAIN_TABS[tabIdx]?.id === "worklog") followLatest = true;
+						tui.requestRender();
+						return;
+					}
+					const digit = Number(data);
+					if (data.length === 1 && digit >= 1 && digit <= EXPLAIN_TABS.length) {
+						tabIdx = digit - 1;
+						if (EXPLAIN_TABS[tabIdx]?.id === "worklog") followLatest = true;
+						tui.requestRender();
+						return;
+					}
+
+					// Worklog-tab scrolling, scope, filter & export controls
+					if (EXPLAIN_TABS[tabIdx]?.id === "worklog") {
+						const pageRows = getViewportRows();
+						if (matchesKey(data, "up") || data === "k") {
+							const cur = followLatest ? lastMaxScroll : scrollTop;
+							scrollTop = Math.max(0, cur - 1);
+							followLatest = false;
+							tui.requestRender();
+							return;
+						}
+						if (matchesKey(data, "down") || data === "j") {
+							const cur = followLatest ? lastMaxScroll : scrollTop;
+							scrollTop = Math.min(lastMaxScroll, cur + 1);
+							if (scrollTop >= lastMaxScroll) followLatest = true;
+							tui.requestRender();
+							return;
+						}
+						if (matchesKey(data, "pageUp") || data === "u") {
+							const cur = followLatest ? lastMaxScroll : scrollTop;
+							scrollTop = Math.max(0, cur - pageRows);
+							followLatest = false;
+							tui.requestRender();
+							return;
+						}
+						if (matchesKey(data, "pageDown") || data === "d") {
+							const cur = followLatest ? lastMaxScroll : scrollTop;
+							scrollTop = Math.min(lastMaxScroll, cur + pageRows);
+							if (scrollTop >= lastMaxScroll) followLatest = true;
+							tui.requestRender();
+							return;
+						}
+						if (data === "g" || matchesKey(data, "home")) {
+							scrollTop = 0;
+							followLatest = false;
+							tui.requestRender();
+							return;
+						}
+						if (data === "G" || matchesKey(data, "end")) {
+							followLatest = true;
+							tui.requestRender();
+							return;
+						}
+						if (data === "s" || data === "S") {
+							scope = scope === "session" ? "recent" : scope === "recent" ? "daily" : "session";
+							followLatest = true;
+							exportBanner = undefined;
+							tui.requestRender();
+							return;
+						}
+						if (data === "f" || data === "F") {
+							filter = filter === "all" ? "learn" : filter === "learn" ? "phases" : "all";
+							followLatest = true;
+							tui.requestRender();
+							return;
+						}
+						if (data === "e" || data === "E") {
+							try {
+								if (scope === "daily") {
+									syncCachesIfNeeded();
+									cachedDaily ??= store.loadCombinedDailyRollups();
+									const saved = store.exportDailyMarkdown(cachedDaily);
+									exportBanner = `Saved ${cachedDaily.length} daily rollups → ${saved}`;
+								} else {
+									const list = filterEntries();
+									const saved = store.exportMarkdown(`PorkiPi Worklog (${scope.toUpperCase()})`, list);
+									exportBanner = `Saved ${list.length} events → ${saved}`;
+								}
+							} catch (err) {
+								exportBanner = `Export failed: ${err instanceof Error ? err.message : String(err)}`;
+							}
+							tui.requestRender();
+							return;
+						}
+						if (data === "c" || data === "C") {
+							if (scope === "session") {
+								worklog.length = 0;
+								worklogVersion += 1;
+								scrollTop = 0;
+								followLatest = true;
+								exportBanner = "Cleared in-memory session view (disk archives untouched)";
+								tui.requestRender();
+							}
+							return;
+						}
+					}
+				},
+				render(width: number): string[] {
+					const activeTab = EXPLAIN_TABS[tabIdx];
+					const innerWidth = Math.max(20, width - 4);
+					const tabStrip = EXPLAIN_TABS.map((t, i) => {
+						const label = `${t.key}:${t.label}`;
+						return i === tabIdx
+							? thm.bg("selectedBg", thm.bold(thm.fg("accent", ` ${label} `)))
+							: thm.fg("dim", ` ${label} `);
+					}).join(thm.fg("borderMuted", "│"));
+
+					if (activeTab.id === "worklog") {
+						syncCachesIfNeeded();
+						const viewportRows = getViewportRows();
+						const allRows = buildWorklogRows(width);
+						const maxScroll = Math.max(0, allRows.length - viewportRows);
+						lastMaxScroll = maxScroll;
+						if (followLatest) {
+							scrollTop = maxScroll;
+						} else {
+							scrollTop = Math.max(0, Math.min(scrollTop, maxScroll));
+						}
+						const visible = allRows.slice(scrollTop, scrollTop + viewportRows);
+						const fromRow = allRows.length === 0 ? 0 : scrollTop + 1;
+						const toRow = Math.min(allRows.length, scrollTop + visible.length);
+						const scopeLabel = scope === "session" ? "SESSION" : scope === "recent" ? "RECENT" : "DAILY";
+						const filterPart =
+							scope === "daily" ? "" : `/${filter === "all" ? "ALL" : filter === "learn" ? "LEARN" : "PHASES"}`;
+						const tailTag = followLatest ? " · LIVE" : "";
+						const diskLabel = `${formatBytesCompact(diskStats.totalBytes)}`;
+
+						const headerPlain = `┌─ PORKIPI LLM X-RAY // WORKLOG [${scopeLabel}${filterPart}${tailTag}] (${fromRow}-${toRow}/${allRows.length} · ${diskLabel}) `;
+						const dashFill = Math.max(1, width - visibleWidth(headerPlain) - 1);
+						const topRule = thm.fg("borderAccent", `${headerPlain}${"─".repeat(dashFill)}┐`);
+						const lines: string[] = [
+							truncateToWidth(topRule, width, "┐"),
+							`${thm.fg("border", "│")} ${truncateToWidth(tabStrip, Math.max(10, width - 2), "…")}`,
+							thm.fg("borderMuted", `├${"─".repeat(Math.max(1, width - 2))}┤`),
+						];
+
+						const innerW = Math.max(16, width - 2);
+						for (const row of visible) {
+							lines.push(`${thm.fg("border", "│")} ${truncateToWidth(row, innerW, "…")}`);
+						}
+						if (exportBanner) {
+							lines.push(
+								`${thm.fg("border", "│")} ${truncateToWidth(thm.fg("accent", exportBanner), innerW, "…")}`,
+							);
+						}
+
+						const footer =
+							thm.fg("border", "└─ ") +
+							thm.fg(
+								"dim",
+								"←/→ 1-9 tabs · ↑/↓ scroll · G latest · s scope (Session/Recent/Daily) · f filter · e export · Esc/q close",
+							);
+						lines.push(truncateToWidth(footer, width, "…"));
+						return lines;
+					}
+
+					const view = buildExplainTabContent(activeTab.id, getLiveSnapshot(), buildCompactExplainInfo());
+					const headerPlain = `┌─ PORKIPI LLM X-RAY // ${view.title} `;
+					const dashFill = Math.max(1, width - visibleWidth(headerPlain) - 1);
+					const topRule = thm.fg("borderAccent", `${headerPlain}${"─".repeat(dashFill)}┐`);
+
+					const lines: string[] = [
+						truncateToWidth(topRule, width, "┐"),
+						`${thm.fg("border", "│")} ${truncateToWidth(tabStrip, Math.max(10, width - 2), "…")}`,
+						thm.fg("borderMuted", `├${"─".repeat(Math.max(1, width - 2))}┤`),
+					];
+
+					for (const rawLine of view.lines) {
+						if (!rawLine) {
+							lines.push(thm.fg("border", "│"));
+							continue;
+						}
+						const styled =
+							rawLine.startsWith("  ") || rawLine.startsWith("   ")
+								? thm.fg("muted", rawLine)
+								: rawLine.endsWith("?") ||
+										rawLine.endsWith(":") ||
+										rawLine.startsWith("1.") ||
+										rawLine.startsWith("2.")
+									? thm.bold(thm.fg("mdLink", rawLine))
+									: thm.fg("text", rawLine);
+						lines.push(`${thm.fg("border", "│")} ${truncateToWidth(styled, innerWidth + 2, "…")}`);
+					}
+
+					const footer =
+						thm.fg("border", "└─ ") +
+						thm.fg("dim", "←/→ or Tab or 1-9 switch topic (1: Worklog · 8: Compact · 9: Math) · Esc/q close");
+					lines.push(truncateToWidth(footer, width, "…"));
+					return lines;
+				},
+				invalidate() {},
+			};
+			return comp;
+		});
+	};
+
+	const explainCompletions = (prefix: string): AutocompleteItem[] | null => {
+		const q = prefix.trim().toLowerCase();
+		const items: AutocompleteItem[] = EXPLAIN_TABS.map((t) => ({
+			value: t.id,
+			label: t.id,
+			description: t.shortDesc,
+		}));
+		const filtered = q
+			? items.filter((i) => i.value.includes(q) || (i.description?.toLowerCase().includes(q) ?? false))
+			: items;
+		return filtered.length > 0 ? filtered : null;
+	};
+
+	pi.registerCommand("explain", {
+		description: "Open interactive LLM X-Ray (1:Worklog, 2:Turn, 3:KV, 4:Speed, 5:DFlash, 8:Compact, 9:Math)",
+		getArgumentCompletions: explainCompletions,
+		handler: (args, ctx) => openExplainOverlay(args, ctx),
+	});
+	pi.registerCommand("xray", {
+		description: "Alias for /explain (interactive LLM X-Ray & timestamped worklog)",
+		getArgumentCompletions: explainCompletions,
+		handler: (args, ctx) => openExplainOverlay(args, ctx),
+	});
+	pi.registerCommand("learn", {
+		description: "Alias for /explain (learn how LLMs work from your live GPU metrics)",
+		getArgumentCompletions: explainCompletions,
+		handler: (args, ctx) => openExplainOverlay(args, ctx),
+	});
+
+	const worklogCompletions = (prefix: string): AutocompleteItem[] | null => {
+		const candidates: AutocompleteItem[] = [
+			{ value: "all", label: "all", description: "This session's timestamped phases, turns, tools & lessons" },
+			{ value: "recent", label: "recent", description: "Cross-session persisted worklog history" },
+			{ value: "daily", label: "daily", description: "Long-term daily rollup summary (turns, tok/s, DFlash, KV %)" },
+			{ value: "learn", label: "learn", description: "Only educational insights & completed turn metrics" },
+			{ value: "phases", label: "phases", description: "Only GPU phases, tools, model & effort events" },
+			{ value: "export", label: "export", description: "Export current worklog to Markdown file" },
+			{ value: "clear", label: "clear", description: "Clear in-memory view (persisted history kept safe)" },
+		];
+		const q = prefix.trim().toLowerCase();
+		const filtered = q ? candidates.filter((c) => c.value.includes(q)) : candidates;
+		return filtered.length > 0 ? filtered : null;
+	};
+
+	pi.registerCommand("worklog", {
+		description: "Open /explain directly on the persistent timestamped Worklog tab (Session / Recent / Daily)",
+		getArgumentCompletions: worklogCompletions,
+		handler: (args, ctx) => openExplainOverlay(args, ctx, { defaultTab: "worklog" }),
+	});
+	pi.registerCommand("timeline", {
+		description: "Alias for /worklog (opens /explain on the persistent timestamped Worklog tab)",
+		getArgumentCompletions: worklogCompletions,
+		handler: (args, ctx) => openExplainOverlay(args, ctx, { defaultTab: "worklog" }),
+	});
+
+	const openSystemPromptOverlay = async (_args: string, ctx: ExtensionCommandContext) => {
+		activeCtx = ctx;
+		const sysPrompt = ctx.getSystemPrompt() ?? "";
+		const charCount = sysPrompt.length;
+		const lineCount = sysPrompt ? sysPrompt.replace(/\r\n?/g, "\n").split("\n").length : 0;
+		const estTokens = sysPrompt ? estimateTextTokens(sysPrompt) : 0;
+		const ctxWindow = ctx.getContextUsage()?.contextWindow ?? ctx.model?.contextWindow ?? 0;
+		const ctxSharePct = ctxWindow > 0 ? (estTokens / ctxWindow) * 100 : undefined;
+		const activeTools = pi.getActiveTools();
+		const profile = detectModelProfile(ctx.model, {
+			targetWeightBytes: telemetry.lastTurn?.targetWeightBytes,
+			dflashWeightBytes: telemetry.lastTurn?.dflashWeightBytes,
+			kvCacheFormat: telemetry.lastTurn?.kvCacheFormat,
+		});
+		const modelLabel = ctx.model ? `${ctx.model.provider}/${ctx.model.id}` : "no-model";
+
+		if (!ctx.hasUI) {
+			const header = `SYSTEM PROMPT // ${modelLabel} (${profile.tier}) · ~${formatTokens(estTokens)} tok (${charCount.toLocaleString()} chars, ${lineCount} lines) · ${activeTools.length} active tools`;
+			ctx.ui.notify(`${header}\n\n${sysPrompt || "(System prompt is empty)"}`, "info");
+			return;
+		}
+
+		await ctx.ui.custom<void>((tui, thm, _kb, done) => {
+			let scrollTop = 0;
+			let lastMaxScroll = 0;
+			let showTools = false;
+			const getViewportRows = () => Math.max(8, Math.min(24, (tui.terminal.rows || 32) - 10));
+
+			const comp: Component & { handleInput(data: string): void } = {
+				handleInput(data: string) {
+					const pageRows = getViewportRows();
+					if (
+						matchesKey(data, "escape") ||
+						matchesKey(data, "ctrl+c") ||
+						matchesKey(data, "enter") ||
+						data === "q" ||
+						data === "Q"
+					) {
+						done(undefined);
+						return;
+					}
+					if (matchesKey(data, "up") || data === "k") {
+						scrollTop = Math.max(0, scrollTop - 1);
+						tui.requestRender();
+						return;
+					}
+					if (matchesKey(data, "down") || data === "j") {
+						scrollTop = Math.min(lastMaxScroll, scrollTop + 1);
+						tui.requestRender();
+						return;
+					}
+					if (matchesKey(data, "pageUp") || data === "u") {
+						scrollTop = Math.max(0, scrollTop - pageRows);
+						tui.requestRender();
+						return;
+					}
+					if (matchesKey(data, "pageDown") || data === "d") {
+						scrollTop = Math.min(lastMaxScroll, scrollTop + pageRows);
+						tui.requestRender();
+						return;
+					}
+					if (data === "g" || matchesKey(data, "home")) {
+						scrollTop = 0;
+						tui.requestRender();
+						return;
+					}
+					if (data === "G" || matchesKey(data, "end")) {
+						scrollTop = lastMaxScroll;
+						tui.requestRender();
+						return;
+					}
+					if (data === "t" || data === "T") {
+						showTools = !showTools;
+						tui.requestRender();
+						return;
+					}
+				},
+				render(width: number): string[] {
+					const innerWidth = Math.max(24, width - 4);
+					const wrapped = formatSystemPromptLines(sysPrompt, innerWidth);
+					const viewportRows = getViewportRows() - (showTools ? 2 : 0);
+					const safeViewport = Math.max(5, viewportRows);
+					const maxScroll = Math.max(0, wrapped.length - safeViewport);
+					lastMaxScroll = maxScroll;
+					scrollTop = Math.max(0, Math.min(scrollTop, maxScroll));
+
+					const visible = wrapped.slice(scrollTop, scrollTop + safeViewport);
+					const fromRow = wrapped.length === 0 ? 0 : scrollTop + 1;
+					const toRow = Math.min(wrapped.length, scrollTop + visible.length);
+
+					const pctNote = ctxSharePct !== undefined ? ` · ${ctxSharePct.toFixed(1)}% ctx` : "";
+					const headerPlain = `┌─ PORKIPI SYSTEM PROMPT // ~${formatTokens(estTokens)} tok (${charCount.toLocaleString()}c${pctNote}) [${fromRow}-${toRow}/${wrapped.length}] `;
+					const dashFill = Math.max(1, width - visibleWidth(headerPlain) - 1);
+					const topRule = thm.fg("borderAccent", `${headerPlain}${"─".repeat(dashFill)}┐`);
+
+					const tierTone =
+						profile.tier === "optimized" ? "accent" : profile.tier === "supported" ? "mdLink" : "muted";
+					const metaLine =
+						thm.fg("muted", "Model: ") +
+						thm.fg("text", modelLabel) +
+						thm.fg("borderMuted", " (") +
+						thm.fg(tierTone, profile.tier) +
+						thm.fg("borderMuted", ") · ") +
+						thm.fg("dim", `${activeTools.length} tools · fixed prefix preserves 95-99% KV cache hits`);
+
+					const lines: string[] = [
+						truncateToWidth(topRule, width, "┐"),
+						`${thm.fg("border", "│")} ${truncateToWidth(metaLine, innerWidth + 2, "…")}`,
+					];
+
+					if (showTools) {
+						const toolsText = activeTools.length > 0 ? activeTools.join(", ") : "(none)";
+						lines.push(
+							`${thm.fg("border", "│")} ${truncateToWidth(thm.fg("mdLink", "Tools: ") + thm.fg("dim", toolsText), innerWidth + 2, "…")}`,
+						);
+					}
+
+					lines.push(thm.fg("borderMuted", `├${"─".repeat(Math.max(1, width - 2))}┤`));
+
+					for (const item of visible) {
+						if (item.kind === "blank") {
+							lines.push(thm.fg("border", "│"));
+							continue;
+						}
+						const styled =
+							item.kind === "heading"
+								? thm.bold(thm.fg("mdLink", item.text))
+								: item.kind === "code"
+									? thm.fg("accent", item.text)
+									: item.kind === "bullet"
+										? thm.fg("text", item.text)
+										: thm.fg("muted", item.text);
+						lines.push(`${thm.fg("border", "│")} ${truncateToWidth(styled, innerWidth + 2, "…")}`);
+					}
+
+					const footer =
+						thm.fg("border", "└─ ") +
+						thm.fg("dim", "↑/↓ scroll · PgUp/PgDn page · g/G top/bottom · t toggle tools · Esc/q close");
+					lines.push(truncateToWidth(footer, width, "…"));
+					return lines;
+				},
+				invalidate() {},
+			};
+			return comp;
+		});
+	};
+
+	pi.registerCommand("system", {
+		description: "Inspect the active system prompt, token footprint, and bound tools",
+		handler: (args, ctx) => openSystemPromptOverlay(args, ctx),
+	});
+	pi.registerCommand("sysprompt", {
+		description: "Alias for /system (inspect active system prompt)",
+		handler: (args, ctx) => openSystemPromptOverlay(args, ctx),
+	});
+
+	pi.registerCommand("prune", {
+		description: "Inspect context token weight per turn and rewind cleanly before heavy bloat",
+		handler: async (_args, ctx: ExtensionCommandContext) => {
+			if (!ctx.hasUI) {
+				ctx.ui.notify("/prune requires interactive UI mode.", "warning");
+				return;
+			}
+			const branch = ctx.sessionManager.getBranch();
+			const items: BranchWeightItem[] = [];
+			let totalEstimated = 0;
+			for (let i = 0; i < branch.length; i++) {
+				const entry = branch[i];
+				const extracted = extractEntryText(entry);
+				if (!extracted) continue;
+				const tokens = estimateTextTokens(extracted.text);
+				totalEstimated += tokens;
+				const preview = extracted.text.replace(/\s+/g, " ").trim().slice(0, 72) || "(empty)";
+				items.push({
+					entryId: entry.id,
+					parentId: entry.parentId ?? null,
+					roleLabel: extracted.roleLabel,
+					preview,
+					tokens,
+					order: i + 1,
+				});
+			}
+
+			if (items.length === 0) {
+				ctx.ui.notify("Session branch has no messages yet.", "info");
+				return;
+			}
+
+			const selected = await ctx.ui.custom<BranchWeightItem | undefined>((tui, thm, _kb, done) => {
+				let sortByWeight = true;
+				let cursor = 0;
+				const maxTokens = Math.max(1, ...items.map((x) => x.tokens));
+
+				const getVisibleItems = () => (sortByWeight ? [...items].sort((a, b) => b.tokens - a.tokens) : [...items]);
+
+				const comp: Component & { handleInput(data: string): void } = {
+					handleInput(data: string) {
+						const list = getVisibleItems();
+						if (matchesKey(data, "escape") || matchesKey(data, "ctrl+c") || data === "q") {
+							done(undefined);
+							return;
+						}
+						if (matchesKey(data, "up") || data === "k") {
+							cursor = Math.max(0, cursor - 1);
+							tui.requestRender();
+							return;
+						}
+						if (matchesKey(data, "down") || data === "j") {
+							cursor = Math.min(list.length - 1, cursor + 1);
+							tui.requestRender();
+							return;
+						}
+						if (data === "s" || data === "S") {
+							sortByWeight = !sortByWeight;
+							cursor = 0;
+							tui.requestRender();
+							return;
+						}
+						if (matchesKey(data, "enter")) {
+							done(list[cursor]);
+							return;
+						}
+					},
+					render(width: number): string[] {
+						const list = getVisibleItems();
+						const maxRows = Math.min(12, list.length);
+						const start = Math.max(0, Math.min(cursor - Math.floor(maxRows / 2), list.length - maxRows));
+						const slice = list.slice(start, start + maxRows);
+
+						const rowWidth = Math.max(10, width - 2);
+						const titlePlain = `┌─ PORKIPI CONTEXT WEIGHT INSPECTOR (~${formatTokens(totalEstimated)} tok · ${sortByWeight ? "heaviest first" : "chronological"}) `;
+						const dashFill = Math.max(1, width - visibleWidth(titlePlain) - 1);
+						const topRule = thm.fg("borderAccent", `${titlePlain}${"─".repeat(dashFill)}┐`);
+						const lines: string[] = [truncateToWidth(topRule, width, "┐")];
+
+						for (let idx = 0; idx < slice.length; idx++) {
+							const item = slice[idx];
+							const isSel = start + idx === cursor;
+							const ratio = item.tokens / maxTokens;
+							const bar = renderContextBar(ratio, 8);
+							const barTone = item.tokens > 8000 ? "error" : item.tokens > 3000 ? "warning" : "accent";
+							const rolePadded = item.roleLabel.slice(0, 11).padEnd(11, " ");
+							const tokPadded = `${formatTokens(item.tokens)}`.padStart(6, " ");
+							const prefix = isSel ? thm.bold(thm.fg("accent", "▸ ")) : "  ";
+							const rowText =
+								prefix +
+								thm.fg(barTone, bar) +
+								" " +
+								thm.bold(thm.fg(barTone, tokPadded)) +
+								" " +
+								thm.fg("mdLink", rolePadded) +
+								" " +
+								thm.fg(isSel ? "text" : "muted", `#${item.order} ${item.preview}`);
+							const truncatedRow = truncateToWidth(rowText, rowWidth, "…");
+							const padSpaces = isSel ? " ".repeat(Math.max(0, rowWidth - visibleWidth(truncatedRow))) : "";
+							const line = isSel ? thm.bg("selectedBg", `${truncatedRow}${padSpaces}`) : truncatedRow;
+							lines.push(`${thm.fg("border", "│")} ${line}`);
+						}
+
+						const footer =
+							thm.fg("border", "└─ ") +
+							thm.fg("dim", "↑/↓ select · s toggle sort · Enter rewind/branch BEFORE entry · Esc close");
+						lines.push(truncateToWidth(footer, width, "…"));
+						return lines;
+					},
+					invalidate() {},
+				};
+				return comp;
+			});
+
+			if (!selected) return;
+			if (!selected.parentId) {
+				ctx.ui.notify("Cannot rewind before the very first entry — use /new for a fresh session.", "warning");
+				return;
+			}
+			const result = await ctx.navigateTree(selected.parentId);
+			if (result.cancelled) {
+				ctx.ui.notify("Rewind cancelled.", "info");
+			} else {
+				ctx.ui.notify(
+					`Branched cleanly before #${selected.order} (${selected.roleLabel}, ~${formatTokens(selected.tokens)} tok reclaimed).`,
+					"info",
+				);
+			}
+		},
+	});
+}

@@ -1,0 +1,167 @@
+diff --git a/include/mengine/types.h b/include/mengine/types.h
+index 03f000e..f407f50 100644
+--- a/include/mengine/types.h
++++ b/include/mengine/types.h
+@@ -441,6 +441,13 @@ struct SpeculativeStats {
+     std::uint64_t lookup_accepted  = 0;
+     std::uint64_t plain_steps      = 0;
+     std::vector<std::uint64_t> accepted_per_position;
++    double draft_conf_sum          = 0.0;
++    double draft_surprisal_sum     = 0.0;
++    std::uint64_t draft_conf_count = 0;
++    double renyi2_bits_sum         = 0.0;
++    std::uint64_t renyi2_count     = 0;
++    std::uint64_t high_conf_tokens = 0;
++    std::uint64_t uncertain_tokens = 0;
+ };
+ 
+ struct ThinkingBudgetStats {
+diff --git a/src/engine/engine.cpp b/src/engine/engine.cpp
+index a9fbf66..2d0b09f 100644
+--- a/src/engine/engine.cpp
++++ b/src/engine/engine.cpp
+@@ -761,6 +761,26 @@ public:
+                 req_spec.dflash_drafted += offered.size();
+                 req_spec.accepted_tokens += std::uint64_t(step_res.accepted);
+                 req_spec.dflash_accepted += std::uint64_t(step_res.accepted);
++                const std::size_t conf_n = std::min(offered.size(), draft_conf.size());
++                for (std::size_t ci = 0; ci < conf_n; ++ci) {
++                    const float raw_p = draft_conf[ci];
++                    if (std::isfinite(raw_p) && raw_p > 0.0f && raw_p <= 1.0001f) {
++                        const double p = std::clamp(static_cast<double>(raw_p), 1e-6, 1.0);
++                        req_spec.draft_conf_sum += p;
++                        req_spec.draft_surprisal_sum += -std::log2(p);
++                        ++req_spec.draft_conf_count;
++                        if (p >= 0.90) ++req_spec.high_conf_tokens;
++                        else if (p < 0.50) ++req_spec.uncertain_tokens;
++                    }
++                    if (ci < draft_conf_exp.size()) {
++                        const float raw_c = draft_conf_exp[ci];
++                        if (std::isfinite(raw_c) && raw_c > 0.0f && raw_c <= 1.0001f) {
++                            const double c = std::clamp(static_cast<double>(raw_c), 1e-6, 1.0);
++                            req_spec.renyi2_bits_sum += -std::log2(c);
++                            ++req_spec.renyi2_count;
++                        }
++                    }
++                }
+             } else if (dec.source == engine::SpecSource::Lookup && !offered.empty()) {
+                 spec_ctrl_->record_lookup_outcome(lk_win, int(offered.size()), step_res.accepted);
+                 prompt_lookup_.observe(step_res.tokens());
+diff --git a/src/serve/http_server.cpp b/src/serve/http_server.cpp
+index 018cfb7..4e236b8 100644
+--- a/src/serve/http_server.cpp
++++ b/src/serve/http_server.cpp
+@@ -56,6 +56,70 @@ void write_anthropic_error(httplib::Response& res, int status, std::string_view
+     res.set_content(body.dump(), "application/json");
+ }
+ 
++json build_openai_usage(const GenerationResult& result) {
++    const std::size_t prompt_tokens     = result.prompt.prompt_tokens;
++    const std::size_t completion_tokens = result.generated_token_ids.size();
++    return {
++        {"prompt_tokens", prompt_tokens},
++        {"completion_tokens", completion_tokens},
++        {"total_tokens", prompt_tokens + completion_tokens},
++        {"prompt_tokens_details", {{"cached_tokens", result.reused_prompt_tokens}}},
++        {"completion_tokens_details", {{"reasoning_tokens", result.reasoning_tokens}}},
++    };
++}
++
++json build_openai_timings(const GenerationResult& result, const MemorySummary& mem) {
++    const std::size_t prompt_total  = result.prompt.prompt_tokens;
++    const std::size_t prompt_reused = std::min<std::size_t>(result.reused_prompt_tokens, prompt_total);
++    const std::size_t prompt_new    = prompt_total - prompt_reused;
++    const std::size_t predicted     = result.generated_token_ids.size();
++    const double prefill_s          = result.timings.prefill_seconds;
++    const double decode_s           = result.timings.decode_seconds;
++    const double prefill_tps        = prefill_s > 0.0 ? double(prompt_new) / prefill_s : 0.0;
++    const double decode_tps         = decode_s > 0.0 ? double(predicted) / decode_s : 0.0;
++    const auto& sp                  = result.speculative;
++    std::vector<std::uint64_t> pos_hist = sp.accepted_per_position;
++    while (!pos_hist.empty() && pos_hist.back() == 0) pos_hist.pop_back();
++    json j = {
++        {"prompt_n", prompt_new},
++        {"prompt_reused_n", prompt_reused},
++        {"prompt_ms", prefill_s * 1000.0},
++        {"prompt_per_second", prefill_tps},
++        {"predicted_n", predicted},
++        {"reasoning_n", result.reasoning_tokens},
++        {"predicted_ms", decode_s * 1000.0},
++        {"predicted_per_second", decode_tps},
++        {"ttft_ms", result.timings.first_token_seconds * 1000.0},
++        {"prepare_ms", result.timings.prepare_seconds * 1000.0},
++        {"spec_rounds", sp.rounds},
++        {"spec_drafted", sp.drafted_tokens},
++        {"spec_accepted", sp.accepted_tokens},
++        {"dflash_rounds", sp.dflash_rounds},
++        {"dflash_drafted", sp.dflash_drafted},
++        {"dflash_accepted", sp.dflash_accepted},
++        {"lookup_rounds", sp.lookup_rounds},
++        {"lookup_accepted", sp.lookup_accepted},
++        {"plain_steps", sp.plain_steps},
++        {"target_weight_bytes", mem.target_weight_bytes},
++        {"dflash_weight_bytes", mem.dflash_weight_bytes},
++        {"kv_cache", std::string(kv_cache_storage_name(mem.kv_cache))},
++    };
++    if (!pos_hist.empty()) {
++        j["accepted_per_position"] = std::move(pos_hist);
++    }
++    if (sp.draft_conf_count > 0) {
++        j["conf_n"]              = sp.draft_conf_count;
++        j["mean_conf"]           = sp.draft_conf_sum / double(sp.draft_conf_count);
++        j["mean_surprisal_bits"] = sp.draft_surprisal_sum / double(sp.draft_conf_count);
++        j["high_conf_n"]         = sp.high_conf_tokens;
++        j["uncertain_n"]         = sp.uncertain_tokens;
++    }
++    if (sp.renyi2_count > 0) {
++        j["mean_renyi2_bits"] = sp.renyi2_bits_sum / double(sp.renyi2_count);
++    }
++    return j;
++}
++
+ std::string openai_finish_reason(FinishReason fr, bool has_tool_calls) {
+     if (has_tool_calls && (fr == FinishReason::StopToken || fr == FinishReason::None)) {
+         return "tool_calls";
+@@ -702,11 +766,8 @@ void HttpServer::handle_openai_chat(const httplib::Request& req, httplib::Respon
+                 {"model", options_.model_id},
+                 {"choices",
+                  json::array({{{"index", 0}, {"message", std::move(msg)}, {"finish_reason", fr}}})},
+-                {"usage",
+-                 {{"prompt_tokens", result.prompt.prompt_tokens},
+-                  {"completion_tokens", result.generated_token_ids.size()},
+-                  {"total_tokens", result.prompt.prompt_tokens + result.generated_token_ids.size()},
+-                  {"prompt_tokens_details", {{"cached_tokens", result.reused_prompt_tokens}}}}},
++                {"usage", build_openai_usage(result)},
++                {"timings", build_openai_timings(result, engine_->memory_summary())},
+             };
+             res.status = 200;
+             res.set_content(out.dump(), "application/json");
+@@ -719,12 +780,13 @@ void HttpServer::handle_openai_chat(const httplib::Request& req, httplib::Respon
+                             OutputConsumerMode::Streaming));
+         const std::string model_id = options_.model_id;
+         const bool include_usage   = parsed.include_usage;
++        const MemorySummary mem_summary = engine_->memory_summary();
+ 
+         res.set_header("Cache-Control", "no-cache");
+         res.set_header("Connection", "keep-alive");
+         res.set_chunked_content_provider(
+             "text/event-stream",
+-            [handle, cid, created, model_id, seq, include_usage](std::size_t, httplib::DataSink& ds) {
++            [handle, cid, created, model_id, seq, include_usage, mem_summary](std::size_t, httplib::DataSink& ds) {
+                 std::atomic<bool> broken{false};
+                 auto send_chunk = [&](const json& j) {
+                     const std::string line = "data: " + j.dump() + "\n\n";
+@@ -815,11 +877,8 @@ void HttpServer::handle_openai_chat(const httplib::Request& req, httplib::Respon
+                                 {"created", created},
+                                 {"model", model_id},
+                                 {"choices", json::array()},
+-                                {"usage",
+-                                 {{"prompt_tokens", result.prompt.prompt_tokens},
+-                                  {"completion_tokens", result.generated_token_ids.size()},
+-                                  {"total_tokens",
+-                                   result.prompt.prompt_tokens + result.generated_token_ids.size()}}},
++                                {"usage", build_openai_usage(result)},
++                                {"timings", build_openai_timings(result, mem_summary)},
+                             });
+                         }
+                         const std::string done = "data: [DONE]\n\n";

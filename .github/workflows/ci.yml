@@ -1,0 +1,79 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+    tags: ["v*.*.*"]
+  pull_request:
+    branches: [main]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  typecheck-and-lint:
+    name: Typecheck & Lint
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+
+      - name: Install dependencies
+        run: npm ci --ignore-scripts
+
+      - name: Build workspace packages
+        run: npm run build:offline
+
+      - name: Typecheck coding-agent
+        run: npx tsc -p packages/coding-agent/tsconfig.build.json --noEmit
+
+      - name: Biome lint & format check (PorkiPi)
+        run: npx biome check packages/coding-agent/src/extensions/porkipi packages/coding-agent/test/porkipi.test.ts
+
+  build-and-test:
+    name: Build & Test (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest]
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+
+      - name: Install dependencies
+        run: npm ci --ignore-scripts
+
+      - name: Build workspace & bundle
+        run: npm run build:offline
+
+      - name: Run PorkiPi & Compaction tests
+        working-directory: packages/coding-agent
+        run: >-
+          npx vitest run
+          test/porkipi.test.ts
+          test/interactive-mode-compaction.test.ts
+          test/compaction.test.ts
+          test/compaction-thinking-model.test.ts
+          test/compaction-extensions.test.ts
+
+      - name: Smoke test bundled CLI
+        run: |
+          node packages/coding-agent/dist/bundle/cli.js --version
+          node packages/coding-agent/dist/bundle/cli.js --help | head -n 20

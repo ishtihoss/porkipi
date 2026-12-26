@@ -1,0 +1,801 @@
+import { execFileSync } from "node:child_process";
+import { existsSync, mkdtempSync, readFileSync, rmSync, statSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { describe, expect, it } from "vitest";
+import { APP_NAME, APP_TITLE, CONFIG_DIR_NAME } from "../src/config.ts";
+import { KEYBINDINGS, KeybindingsManager } from "../src/core/keybindings.ts";
+import { BUILTIN_SLASH_COMMANDS } from "../src/core/slash-commands.ts";
+import {
+	appendWorklogEntry,
+	buildExplainTabContent,
+	buildLearningMicroInsight,
+	computeBpeStats,
+	computeCompactionProgress,
+	computeKvMemoryStats,
+	computeRooflineStats,
+	computeTokenEntropyFromTopLogprobs,
+	DEFAULT_PORKIPI_CONFIG,
+	detectModelProfile,
+	detectReasoningLoop,
+	EXPLAIN_TABS,
+	formatDurationCompact,
+	formatLiveToolOutputLine,
+	formatRollingThoughtLines,
+	formatSystemPromptLines,
+	formatTurnSummaryLine,
+	formatWorklogTime,
+	inspectBashCommandMeta,
+	normalizePorkiPiConfig,
+	parseProviderTimings,
+	parsePsDescendants,
+	parseThinkingPrefix,
+	renderContextBar,
+	renderPulseBar,
+	resolveExplainTabId,
+	resolveModelArchSpec,
+	shouldTriggerAutoCompact,
+	shouldTrimTool,
+	solveSpeculativeAlpha,
+	stripAnsiSequences,
+	trimToolResultText,
+	type WorklogEntry,
+	wrapWorklogText,
+} from "../src/extensions/porkipi/helpers.ts";
+import { formatBytesCompact, toCompactTurnTelemetry, WorklogStore } from "../src/extensions/porkipi/worklog-store.ts";
+import {
+	DEFAULT_THEME_NAME,
+	getAvailableThemes,
+	getThemeByName,
+	initTheme,
+	PORKICODER_THEME_NAME,
+	theme,
+} from "../src/modes/interactive/theme/theme.ts";
+import { checkForNewPiVersion } from "../src/utils/version-check.ts";
+
+describe("PorkiPi fork identity, theme, and force-push keybinding", () => {
+	it("identifies as porkipi while sharing ~/.pi config dir with stock pi", () => {
+		expect(APP_NAME).toBe("porkipi");
+		expect(APP_TITLE).toBe("PORKIPI");
+		expect(CONFIG_DIR_NAME).toBe(".pi");
+	});
+
+	it("skips upstream pi.dev version update nags", async () => {
+		expect(await checkForNewPiVersion("1.12.0")).toBeUndefined();
+	});
+
+	it("ships the PorkiCoder Matrix theme as the built-in default", () => {
+		expect(DEFAULT_THEME_NAME).toBe(PORKICODER_THEME_NAME);
+		expect(getAvailableThemes()).toContain("porkicoder");
+		const porkiTheme = getThemeByName("porkicoder");
+		expect(porkiTheme).toBeDefined();
+		expect(porkiTheme?.name).toBe("porkicoder");
+		expect(porkiTheme?.appearance).toBe("dark");
+		initTheme();
+		expect(theme.name).toBe("porkicoder");
+	});
+
+	it("registers native Option+M / Alt+M force-push keybinding", () => {
+		expect(KEYBINDINGS["app.message.forcePush"].defaultKeys).toBe("alt+m");
+		const kb = new KeybindingsManager();
+		expect(kb.getKeys("app.message.forcePush")).toEqual(["alt+m"]);
+	});
+
+	it("exposes ergonomic slash commands (/exit, /effort, /model, /models, /clear, /help, /status, /rewind, /stop)", () => {
+		const names = new Set(BUILTIN_SLASH_COMMANDS.map((c) => c.name));
+		for (const cmd of [
+			"exit",
+			"q",
+			"quit",
+			"effort",
+			"thinking",
+			"model",
+			"models",
+			"clear",
+			"reset",
+			"help",
+			"status",
+			"usage",
+			"rewind",
+			"stop",
+			"abort",
+		]) {
+			expect(names.has(cmd)).toBe(true);
+		}
+	});
+});
+
+describe("PorkiPi PGX / Muse extension helpers", () => {
+	it("parses per-turn thinking effort prefixes without colliding with @file mentions", () => {
+		expect(parseThinkingPrefix("@low run git status")).toEqual({ level: "low", text: "run git status" });
+		expect(parseThinkingPrefix("@med check failing tests")).toEqual({ level: "medium", text: "check failing tests" });
+		expect(parseThinkingPrefix("@XHIGH audit race conditions")).toEqual({
+			level: "xhigh",
+			text: "audit race conditions",
+		});
+		expect(parseThinkingPrefix("@off say hi")).toEqual({ level: "off", text: "say hi" });
+		expect(parseThinkingPrefix("@src/index.ts explain this")).toBeUndefined();
+		expect(parseThinkingPrefix("@low")).toBeUndefined();
+		expect(parseThinkingPrefix("@low /model")).toBeUndefined();
+		expect(parseThinkingPrefix("@low !git status")).toBeUndefined();
+		expect(parseThinkingPrefix("plain prompt")).toBeUndefined();
+	});
+
+	it("detects repeated reasoning loops while allowing normal thinking", () => {
+		const normal =
+			"First let's check packages/coding-agent/src/config.ts to see how getAgentDir reads environment variables. " +
+			"Then we should inspect theme-controller.ts to verify how default themes resolve when no theme is set. " +
+			"After that, let's check interactive-mode.ts around handleFollowUp and handleDequeue to wire handleForcePush cleanly.";
+		expect(detectReasoningLoop(normal).detected).toBe(false);
+
+		const block = "Wait, let me re-verify the exact line offset before editing the file because I want to be sure. ";
+		const loopByBlock = `${normal}\n${block.repeat(4)}`;
+		expect(detectReasoningLoop(loopByBlock).detected).toBe(true);
+
+		const clauseLoop = [
+			normal,
+			"Let me double check if the buffer offset starts at zero or one in this parser.",
+			"Actually maybe not.",
+			"Let me double check if the buffer offset starts at zero or one in this parser.",
+			"Hold on a second.",
+			"Let me double check if the buffer offset starts at zero or one in this parser.",
+			"Wait again.",
+			"Let me double check if the buffer offset starts at zero or one in this parser.",
+		].join("\n");
+		expect(detectReasoningLoop(clauseLoop).detected).toBe(true);
+	});
+
+	it("strips ANSI and trims noisy tool outputs with mode-0600 disk spill", () => {
+		const spillDir = mkdtempSync(join(tmpdir(), "porkipi-test-spill-"));
+		try {
+			const ansiLine = "\x1b[32mPASS\x1b[0m src/example.test.ts\n";
+			expect(stripAnsiSequences(ansiLine)).toBe("PASS src/example.test.ts\n");
+
+			const huge = Array.from({ length: 400 }, (_, i) => `\x1b[32mLINE ${i + 1}\x1b[0m: ${"x".repeat(60)}`).join(
+				"\n",
+			);
+			expect(shouldTrimTool("bash", huge.length, 4000)).toBe(true);
+			expect(shouldTrimTool("mcp__brave_search__brave_web_search", huge.length, 4000)).toBe(true);
+			expect(shouldTrimTool("web_fetch", 25_000, 16_000)).toBe(false);
+			expect(shouldTrimTool("web_fetch", 40_000, 16_000)).toBe(true);
+			expect(shouldTrimTool("read", 5000, 4000)).toBe(false);
+			expect(shouldTrimTool("read", 9000, 4000)).toBe(true);
+
+			const res = trimToolResultText(huge, {
+				toolName: "bash",
+				toolCallId: "call_123",
+				trimChars: 4000,
+				spillDir,
+			});
+			expect(res.trimmed).toBe(true);
+			expect(res.spillPath).toBeDefined();
+			expect(existsSync(res.spillPath!)).toBe(true);
+			expect(statSync(res.spillPath!).mode & 0o777).toBe(0o600);
+			expect(readFileSync(res.spillPath!, "utf-8")).not.toContain("\x1b[");
+			expect(res.text).toContain("LINE 1:");
+			expect(res.text).toContain("LINE 400:");
+			expect(res.text).toContain(res.spillPath!);
+			expect(res.text.length).toBeLessThan(huge.length);
+		} finally {
+			rmSync(spillDir, { recursive: true, force: true });
+		}
+	});
+
+	it("formats context bar, rolling thought lines, durations, and config normalization", () => {
+		expect(renderContextBar(0.5, 10)).toBe("█████░░░░░");
+		expect(renderContextBar(1.5, 8)).toBe("████████");
+		expect(renderPulseBar(0, 10, 3)).toBe("███░░░░░░░");
+		expect(renderPulseBar(3, 10, 3)).toBe("░░░███░░░░");
+		expect(renderPulseBar(7, 10, 3)).toBe("░░░░░░░███");
+		expect(renderPulseBar(8, 10, 3)).toBe("░░░░░░███░");
+
+		const agyMeta = inspectBashCommandMeta(
+			'cd /workspace/demo && timeout 540 agy --add-dir /workspace/demo -p "fix physics" 2>&1 | tail -60',
+		);
+		expect(agyMeta.timeoutSec).toBe(540);
+		expect(agyMeta.bufferedByPipe).toBe("tail");
+		expect(agyMeta.targetDir).toBe("/workspace/demo");
+		expect(agyMeta.summary).toContain("timeout 540 agy");
+		expect(inspectBashCommandMeta("npm test").bufferedByPipe).toBeUndefined();
+		expect(inspectBashCommandMeta("timeout 5m pytest").timeoutSec).toBe(300);
+
+		const psSample = [
+			" 98387 84677  0.4  85000 S+ porkipi",
+			"  7647 98387  0.0   2400 Ss /bin/bash",
+			"  7648  7647  0.0   1200 S  timeout",
+			"  7649  7647  0.0   1100 S  tail",
+			"  7650  7648  6.4 312000 R  /opt/homebrew/Caskroom/antigravity-cli/antigravity",
+			"  9999     1 12.0 200000 R  unrelated-app",
+		].join("\n");
+		const desc = parsePsDescendants(psSample, 98387);
+		expect(desc?.leafName).toBe("antigravity");
+		expect(desc?.totalCpuPct).toBeCloseTo(6.4, 1);
+		expect(desc?.totalRssBytes).toBe((2400 + 1200 + 1100 + 312000) * 1024);
+		expect(desc?.isRunning).toBe(true);
+		expect(parsePsDescendants(psSample, 123456)).toBeUndefined();
+
+		expect(formatLiveToolOutputLine('{"type":"tool_use","name":"edit_file"}')).toBe("[tool_use] edit_file");
+		expect(formatLiveToolOutputLine('{"delta":"Updating physics loop"}')).toBe("Updating physics loop");
+		expect(formatLiveToolOutputLine("plain stdout line")).toBe("plain stdout line");
+		expect(formatDurationCompact(1250)).toBe("1.3s");
+		expect(formatDurationCompact(65_000)).toBe("1m05s");
+
+		const lines = formatRollingThoughtLines(
+			"line one\n\nline two is a bit longer here\nline three\nline four",
+			24,
+			3,
+		);
+		expect(lines.length).toBe(3);
+		expect(lines[lines.length - 1]).toBe("line four");
+
+		expect(DEFAULT_PORKIPI_CONFIG.ticker).toBe(false);
+		expect(DEFAULT_PORKIPI_CONFIG.learn).toBe(true);
+		expect(DEFAULT_PORKIPI_CONFIG.autoCompactPercent).toBe(50);
+		expect(normalizePorkiPiConfig(null)).toEqual(DEFAULT_PORKIPI_CONFIG);
+		expect(
+			normalizePorkiPiConfig({
+				hud: false,
+				learn: false,
+				watchdog: "auto",
+				trimChars: 24000,
+				autoCompactPercent: 65,
+			}),
+		).toEqual({
+			hud: false,
+			ticker: false,
+			learn: false,
+			watchdog: "auto",
+			trimChars: 24000,
+			autoCompactPercent: 65,
+		});
+		expect(normalizePorkiPiConfig({ autoCompactPercent: 0 }).autoCompactPercent).toBe(0);
+		expect(normalizePorkiPiConfig({ autoCompactPercent: 5 }).autoCompactPercent).toBe(50);
+		expect(normalizePorkiPiConfig({ autoCompactPercent: 120 }).autoCompactPercent).toBe(50);
+	});
+
+	it("parses mengine/llama timings and generates live educational insights and X-Ray tabs", () => {
+		const timings = parseProviderTimings({
+			prompt_n: 16,
+			prompt_reused_n: 27242,
+			prompt_ms: 12.5,
+			prompt_per_second: 1680,
+			predicted_n: 342,
+			reasoning_n: 260,
+			predicted_ms: 13400,
+			predicted_per_second: 25.5,
+			ttft_ms: 185,
+			dflash_rounds: 100,
+			dflash_accepted: 230,
+			lookup_accepted: 12,
+		});
+		expect(timings?.promptReused).toBe(27242);
+		expect(timings?.dflashAccepted).toBe(230);
+		expect(timings?.reasoningN).toBe(260);
+		expect(parseProviderTimings({})).toBeUndefined();
+
+		const metrics = {
+			modelId: "pgx/muse-glimmer-1.5",
+			promptNew: 16,
+			promptReused: 27242,
+			prefillMs: 12.5,
+			prefillTokPerSec: 1680,
+			predictedTokens: 342,
+			reasoningTokens: 260,
+			answerTokens: 82,
+			decodeMs: 13400,
+			decodeTokPerSec: 25.5,
+			ttftMs: 185,
+			kvHitRate: 99.94,
+			dflashRounds: 100,
+			dflashAccepted: 230,
+			lookupAccepted: 12,
+			dflashTokPerRound: 3.3,
+			estPrefillSavedMs: 16215,
+			contextTokens: 28000,
+			contextWindow: 262144,
+		};
+
+		const insights = [0, 1, 2, 3, 4, 5].map((i) => buildLearningMicroInsight(metrics, i));
+		expect(insights.some((s) => s.includes("KV Cache 100% hit") || s.includes("KV Cache 99% hit"))).toBe(true);
+		expect(insights.some((s) => s.includes("DFlash-2") && s.includes("3.30 tok/pass"))).toBe(true);
+		expect(insights.some((s) => s.includes("Prefill") && s.includes("Decode 25.5 t/s"))).toBe(true);
+		expect(insights.some((s) => s.includes("Thinking split: 76%"))).toBe(true);
+		expect(buildLearningMicroInsight(undefined, 0)).toContain("Prefill");
+		expect(buildLearningMicroInsight(undefined, 0, { phase: "prefill", elapsedMs: 500 })).toContain("[PREFILL]");
+		expect(
+			buildLearningMicroInsight(undefined, 0, {
+				phase: "thinking",
+				elapsedMs: 2000,
+				estTokens: 120,
+				liveTokPerSec: 25.4,
+			}),
+		).toContain("[THINK]");
+		expect(
+			buildLearningMicroInsight(undefined, 0, {
+				phase: "thinking",
+				elapsedMs: 12000,
+				estTokens: 320,
+				liveTokPerSec: 25.4,
+			}),
+		).toContain("[DECODE PHYSICS]");
+		expect(buildLearningMicroInsight(undefined, 0, { phase: "tool", activeToolName: "bash" })).toContain(
+			"[TOOL: bash]",
+		);
+
+		expect(EXPLAIN_TABS[0].id).toBe("worklog");
+		expect(EXPLAIN_TABS[0].key).toBe("1");
+		expect(EXPLAIN_TABS[1].id).toBe("turn");
+		expect(EXPLAIN_TABS[7].id).toBe("compact");
+		expect(EXPLAIN_TABS[7].key).toBe("8");
+		expect(EXPLAIN_TABS[8].id).toBe("math");
+		expect(EXPLAIN_TABS[8].key).toBe("9");
+		expect(resolveExplainTabId("")).toBe("worklog");
+		expect(resolveExplainTabId("1")).toBe("worklog");
+		expect(resolveExplainTabId("worklog")).toBe("worklog");
+		expect(resolveExplainTabId("2")).toBe("turn");
+		expect(resolveExplainTabId("kv")).toBe("kv");
+		expect(resolveExplainTabId("dflash")).toBe("spec");
+		expect(resolveExplainTabId("prefill")).toBe("speed");
+		expect(resolveExplainTabId("compact")).toBe("compact");
+		expect(resolveExplainTabId("8")).toBe("compact");
+		expect(resolveExplainTabId("math")).toBe("math");
+		expect(resolveExplainTabId("roofline")).toBe("math");
+		expect(resolveExplainTabId("entropy")).toBe("math");
+		expect(resolveExplainTabId("9")).toBe("math");
+		for (const tab of EXPLAIN_TABS) {
+			const view = buildExplainTabContent(tab.id, metrics, {
+				autoCompactPercent: 50,
+				keepRecentTokens: 20_000,
+				contextTokens: 98_000,
+				contextWindow: 262_144,
+				lastCompaction: {
+					timestampMs: 1_700_000_000_000,
+					reason: "auto",
+					tokensBefore: 134_000,
+					tokensAfter: 22_000,
+					durationMs: 38_500,
+				},
+			});
+			expect(view.title.length).toBeGreaterThan(0);
+			expect(view.lines.length).toBeGreaterThanOrEqual(2);
+		}
+		const compactView = buildExplainTabContent("compact", metrics, {
+			autoCompactPercent: 50,
+			keepRecentTokens: 20_000,
+			contextTokens: 98_000,
+			contextWindow: 262_144,
+			lastCompaction: {
+				timestampMs: 1_700_000_000_000,
+				reason: "auto",
+				tokensBefore: 134_000,
+				tokensAfter: 22_000,
+				durationMs: 38_500,
+			},
+		});
+		expect(compactView.lines.join("\n")).toContain("Auto-compact: ON at 50% HUD");
+		expect(compactView.lines.join("\n")).toContain("KV Cache reset");
+		expect(compactView.lines.join("\n")).toContain("134k tok → ~22k tok");
+
+		// Auto-compact trigger logic + hysteresis + monotonic live progress bar
+		expect(
+			shouldTriggerAutoCompact({
+				autoCompactPercent: 50,
+				contextPercent: 49.9,
+				contextTokens: 130_800,
+				contextWindow: 262_144,
+				sawCompletedAssistantTurn: true,
+				isIdle: true,
+				hasPendingMessages: false,
+				inFlight: false,
+			}),
+		).toBe(false);
+		expect(
+			shouldTriggerAutoCompact({
+				autoCompactPercent: 50,
+				contextPercent: 50.2,
+				contextTokens: 131_600,
+				contextWindow: 262_144,
+				sawCompletedAssistantTurn: true,
+				isIdle: true,
+				hasPendingMessages: false,
+				inFlight: false,
+			}),
+		).toBe(true);
+		expect(
+			shouldTriggerAutoCompact({
+				autoCompactPercent: 50,
+				contextPercent: 52,
+				contextTokens: 136_000,
+				contextWindow: 262_144,
+				sawCompletedAssistantTurn: false,
+				isIdle: true,
+				hasPendingMessages: false,
+				inFlight: false,
+			}),
+		).toBe(false);
+		expect(
+			shouldTriggerAutoCompact({
+				autoCompactPercent: 50,
+				contextPercent: 54,
+				contextTokens: 141_000,
+				contextWindow: 262_144,
+				sawCompletedAssistantTurn: true,
+				isIdle: true,
+				hasPendingMessages: false,
+				inFlight: false,
+				lastPostCompactPercent: 52,
+			}),
+		).toBe(false);
+		expect(
+			shouldTriggerAutoCompact({
+				autoCompactPercent: 50,
+				contextPercent: 58,
+				contextTokens: 152_000,
+				contextWindow: 262_144,
+				sawCompletedAssistantTurn: true,
+				isIdle: true,
+				hasPendingMessages: false,
+				inFlight: false,
+				lastPostCompactPercent: 52,
+			}),
+		).toBe(true);
+		expect(
+			shouldTriggerAutoCompact({
+				autoCompactPercent: 0,
+				contextPercent: 90,
+				contextTokens: 235_000,
+				contextWindow: 262_144,
+				sawCompletedAssistantTurn: true,
+				isIdle: true,
+				hasPendingMessages: false,
+				inFlight: false,
+			}),
+		).toBe(false);
+
+		const p0 = computeCompactionProgress({
+			phase: "preparing",
+			elapsedMs: 100,
+			tokensBefore: 131_000,
+			keepRecentTokens: 20_000,
+			thinkingChars: 0,
+			summaryChars: 0,
+		});
+		const p1 = computeCompactionProgress({
+			phase: "prefill",
+			elapsedMs: 15_000,
+			tokensBefore: 131_000,
+			keepRecentTokens: 20_000,
+			thinkingChars: 0,
+			summaryChars: 0,
+			maxSeenPercent: p0,
+		});
+		const p2 = computeCompactionProgress({
+			phase: "thinking",
+			elapsedMs: 25_000,
+			tokensBefore: 131_000,
+			keepRecentTokens: 20_000,
+			thinkingChars: 1600,
+			summaryChars: 0,
+			maxSeenPercent: p1,
+		});
+		const p3 = computeCompactionProgress({
+			phase: "writing",
+			elapsedMs: 40_000,
+			tokensBefore: 131_000,
+			keepRecentTokens: 20_000,
+			thinkingChars: 2400,
+			summaryChars: 2400,
+			maxSeenPercent: p2,
+		});
+		const p4 = computeCompactionProgress({
+			phase: "saving",
+			elapsedMs: 45_000,
+			tokensBefore: 131_000,
+			keepRecentTokens: 20_000,
+			thinkingChars: 2400,
+			summaryChars: 3600,
+			maxSeenPercent: p3,
+		});
+		expect(p0).toBeLessThan(p1);
+		expect(p1).toBeLessThan(p2);
+		expect(p2).toBeLessThan(p3);
+		expect(p3).toBeLessThan(p4);
+		expect(p4).toBeLessThanOrEqual(99);
+
+		// Worklog chronological dedupe, wrapping, and turn summary formatting
+		const log: WorklogEntry[] = [];
+		expect(
+			appendWorklogEntry(log, { timestampMs: 1_700_000_000_000, kind: "PREFILL", text: "Encoding prompt" }),
+		).toBe(true);
+		expect(
+			appendWorklogEntry(log, { timestampMs: 1_700_000_000_100, kind: "PREFILL", text: "Encoding prompt" }),
+		).toBe(false);
+		expect(
+			appendWorklogEntry(log, { timestampMs: 1_700_000_001_000, kind: "LEARN", text: "Slot 1", dedupeKey: "s1" }),
+		).toBe(true);
+		expect(
+			appendWorklogEntry(log, {
+				timestampMs: 1_700_000_002_000,
+				kind: "LEARN",
+				text: "Slot 1 updated",
+				dedupeKey: "s1",
+			}),
+		).toBe(false);
+		expect(log.length).toBe(2);
+		expect(formatWorklogTime(1_700_000_000_000)).toMatch(/^\d{2}:\d{2}:\d{2}$/);
+		if (process.platform !== "win32") {
+			const osHour = execFileSync("date", ["+%H"], { encoding: "utf-8" }).trim();
+			expect(formatWorklogTime(Date.now()).slice(0, 2)).toBe(osHour);
+		}
+		expect(wrapWorklogText("one two three four five six seven eight", 16).length).toBeGreaterThanOrEqual(3);
+		const summary = formatTurnSummaryLine(metrics);
+		expect(summary).toContain("25.5 t/s");
+		expect(summary).toContain("DFLASH 3.30x");
+		expect(summary).toContain("KV 99%");
+	});
+
+	it("computes exact Roofline GB/s, hybrid KV memory, DFlash α, BPE ratio & Shannon entropy", () => {
+		// 1. Extended mengine timings parsing (weight bytes, accepted_per_position, GPU softmax confidence)
+		const extTimings = parseProviderTimings({
+			dflash_rounds: 100,
+			dflash_drafted: 500,
+			dflash_accepted: 228,
+			predicted_n: 328,
+			predicted_ms: 13200,
+			predicted_per_second: 24.85,
+			accepted_per_position: [82, 62, 44, 26, 14],
+			target_weight_bytes: 31310315520,
+			dflash_weight_bytes: 1975684956,
+			kv_cache: "nvfp4",
+			conf_n: 500,
+			mean_conf: 0.84,
+			mean_surprisal_bits: 0.31,
+			mean_renyi2_bits: 0.48,
+			high_conf_n: 360,
+			uncertain_n: 45,
+		});
+		expect(extTimings?.acceptedPerPosition).toEqual([82, 62, 44, 26, 14]);
+		expect(extTimings?.kvCacheFormat).toBe("nvfp4");
+		expect(extTimings?.meanSurprisalBits).toBeCloseTo(0.31, 4);
+
+		// 2. Muse-Glimmer hybrid SWA (39L W=2048) + Full (13L) KV math matches real .mekv ~3.66 KiB/tok
+		const museArch = resolveModelArchSpec("pgx/muse-glimmer-1.5");
+		expect(museArch).toBeDefined();
+		expect(resolveModelArchSpec("anthropic/claude-opus")).toBeUndefined(); // never fabricates GB10 for cloud models
+		const kv100k = computeKvMemoryStats(museArch!, 100_000);
+		expect(kv100k.kvBytesPerFullTok).toBeCloseTo(3744, 1); // 2 * 13 * 2 * 128 * 0.5625
+		expect(kv100k.kvFullBytes).toBeCloseTo(374_400_000, -3);
+		expect(kv100k.kvSwaBytes).toBeCloseTo(23_003_136, -3);
+		expect(kv100k.compressionVsFullBf16).toBeGreaterThan(10); // hybrid SWA + NVFP4 vs 52 full BF16 layers!
+
+		// 3. Roofline GB/s & Arithmetic Intensity on live PGX Muse speed (24.8 tok/s @ 3.28 tok/rnd)
+		const roof = computeRooflineStats(
+			{
+				modelId: "pgx/muse-glimmer-1.5",
+				promptNew: 500,
+				promptReused: 99_500,
+				prefillTokPerSec: 1600,
+				predictedTokens: 328,
+				reasoningTokens: 240,
+				answerTokens: 88,
+				decodeMs: 13_200,
+				decodeTokPerSec: 24.85,
+				dflashRounds: 100,
+				dflashDrafted: 500,
+				dflashAccepted: 228,
+				dflashTokPerRound: 3.28,
+				contextTokens: 100_000,
+				contextWindow: 262_144,
+			},
+			museArch!,
+		);
+		expect(roof).toBeDefined();
+		expect(roof!.impliedMinSpecMultiplier).toBeUndefined();
+		expect(roof!.passesPerSec).toBeCloseTo(7.575, 2);
+		expect(roof!.achievedBandwidthGBs).toBeGreaterThan(240);
+		expect(roof!.achievedBandwidthGBs).toBeLessThan(273);
+		expect(roof!.decodeArithmeticIntensity).toBeLessThan(10); // proves memory-bandwidth bound
+		expect(roof!.prefillTflops).toBeCloseTo(96, 0); // 2 * 30B * 1600 tok/s = 96 TFLOP/s
+
+		// Roofline honesty guard when speculative rounds aren't reported yet
+		const roofUnreported = computeRooflineStats(
+			{
+				modelId: "pgx/muse-glimmer-1.5",
+				promptNew: 500,
+				promptReused: 50_000,
+				predictedTokens: 300,
+				reasoningTokens: 0,
+				answerTokens: 300,
+				decodeTokPerSec: 24.8,
+				contextTokens: 50_500,
+			},
+			museArch!,
+		);
+		expect(roofUnreported?.impliedMinSpecMultiplier).toBeGreaterThan(2.5);
+
+		// 4. Exact geometric inversion for speculative acceptance rate α
+		const k = 5;
+		const trueAlpha = 0.75;
+		const exactTau = (1 - trueAlpha ** (k + 1)) / (1 - trueAlpha); // 3.2880859375
+		expect(solveSpeculativeAlpha(exactTau, k)).toBeCloseTo(trueAlpha, 4);
+		expect(solveSpeculativeAlpha(1.0, k)).toBe(0);
+		expect(solveSpeculativeAlpha(k + 1, k)).toBe(1);
+
+		// 5. BPE compression ratio
+		const bpe = computeBpeStats(960, 264, 328, 240, 88);
+		expect(bpe.charsPerToken).toBeCloseTo(1224 / 328, 3);
+		expect(bpe.thinkCharsPerToken).toBeCloseTo(4.0, 3);
+		expect(bpe.answerCharsPerToken).toBeCloseTo(3.0, 3);
+
+		// 6. Exact Shannon entropy H = -Σ p log₂ p
+		const uniform4 = computeTokenEntropyFromTopLogprobs([
+			{ logprob: Math.log(0.25) },
+			{ logprob: Math.log(0.25) },
+			{ logprob: Math.log(0.25) },
+			{ logprob: Math.log(0.25) },
+		]);
+		expect(uniform4?.entropyBits).toBeCloseTo(2.0, 5);
+		expect(uniform4?.top1Prob).toBeCloseTo(0.25, 5);
+		const det = computeTokenEntropyFromTopLogprobs([{ logprob: 0 }]);
+		expect(det?.entropyBits).toBe(0);
+		expect(det?.top1Prob).toBe(1);
+
+		// 7. 9:Math tab renders all 5 engineering & math sections cleanly
+		const mathView = buildExplainTabContent("math", {
+			modelId: "pgx/muse-glimmer-1.5",
+			promptNew: 500,
+			promptReused: 99_500,
+			prefillTokPerSec: 1600,
+			predictedTokens: 328,
+			reasoningTokens: 240,
+			answerTokens: 88,
+			decodeMs: 13_200,
+			decodeTokPerSec: 24.85,
+			specRounds: 100,
+			dflashRounds: 100,
+			dflashDrafted: 500,
+			dflashAccepted: 228,
+			acceptedPerPosition: [82, 62, 44, 26, 14],
+			dflashTokPerRound: 3.28,
+			dflashAlpha: 0.748,
+			bpeCharsPerToken: 3.73,
+			bpeThinkCharsPerToken: 4.0,
+			bpeAnswerCharsPerToken: 3.0,
+			entropySource: "dflash_softmax",
+			meanEntropyBits: 0.31,
+			meanRenyi2Bits: 0.48,
+			meanTop1Prob: 0.84,
+			entropyTokenCount: 500,
+			highConfPct: 72,
+			uncertainPct: 9,
+			contextTokens: 100_000,
+			contextWindow: 262_144,
+		});
+		const mathText = mathView.lines.join("\n");
+		expect(mathText).toContain("1. Roofline BW");
+		expect(mathText).toContain("2. KV & Attention");
+		expect(mathText).toContain("3. DFlash α Math");
+		expect(mathText).toContain("4. BPE Tokenizer");
+		expect(mathText).toContain("5. Entropy & Conf");
+		expect(mathText).toContain("GB/s");
+		expect(mathText).toContain("α=74.8%");
+		expect(mathText).toContain("3.73 chars/tok");
+		expect(mathText).toContain("0.31 bits/tok");
+	});
+
+	it("persists worklog with hard size cap, gzip rotation, lossless daily rollups, hydration & export", () => {
+		const dir = mkdtempSync(join(tmpdir(), "porkipi-wl-store-"));
+		try {
+			const store = new WorklogStore({
+				dir,
+				maxCurrentBytes: 600,
+				maxArchives: 2,
+				maxDailyRows: 30,
+			});
+			const day1 = new Date("2026-12-25T15:00:00Z").getTime();
+			const day2 = new Date("2026-12-26T15:00:00Z").getTime();
+
+			// Write enough records across two days & sessions to trigger multiple gzip rotations + archive pruning
+			for (let i = 0; i < 18; i++) {
+				const ts = i < 10 ? day1 + i * 1000 : day2 + i * 1000;
+				const sid = i < 10 ? "sess-A" : "sess-B";
+				store.append({
+					ts,
+					sid,
+					k: "TURN",
+					t: `Turn #${i}: 25.5 t/s · DFLASH 3.30x · KV 99% (padding ${"x".repeat(40)})`,
+					m: toCompactTurnTelemetry({
+						modelId: "pgx/muse-glimmer-1.5",
+						promptNew: 20,
+						promptReused: 2000,
+						predictedTokens: 300,
+						reasoningTokens: 210,
+						answerTokens: 90,
+						decodeTokPerSec: 25.5,
+						dflashTokPerRound: 3.3,
+						kvHitRate: 99.0,
+					}),
+				});
+			}
+
+			// Verify archive count is strictly bounded to maxArchives (2)
+			const stats = store.getStorageStats();
+			expect(stats.archiveCount).toBeLessThanOrEqual(2);
+			expect(stats.totalBytes).toBeGreaterThan(0);
+			expect(formatBytesCompact(stats.totalBytes)).toMatch(/B|KB|MB/);
+
+			// Daily rollups MUST preserve ALL 18 turns even though oldest archives were pruned!
+			const rollups = store.loadCombinedDailyRollups();
+			const totalTurns = rollups.reduce((acc, r) => acc + r.turns, 0);
+			expect(totalTurns).toBe(18);
+			expect(rollups.length).toBeGreaterThanOrEqual(1);
+			expect(rollups[0].tpsSum / rollups[0].tpsCount).toBeCloseTo(25.5, 1);
+			expect(rollups[0].dflashSum / rollups[0].dflashCount).toBeCloseTo(3.3, 1);
+
+			// Session hydration returns the newest chronological entries for sess-B (strictly ending with Turn #17)
+			const hydratedB = store.loadSessionEntries("sess-B", 50);
+			expect(hydratedB.length).toBeGreaterThanOrEqual(4);
+			expect(hydratedB[hydratedB.length - 1].text).toContain("Turn #17");
+			for (let i = 1; i < hydratedB.length; i++) {
+				expect(hydratedB[i].timestampMs).toBeGreaterThanOrEqual(hydratedB[i - 1].timestampMs);
+			}
+
+			// Markdown export writes mode-0600 file cleanly
+			const exportPath = store.exportMarkdown("Test Worklog", hydratedB);
+			expect(existsSync(exportPath)).toBe(true);
+			expect(statSync(exportPath).mode & 0o777).toBe(0o600);
+			const md = readFileSync(exportPath, "utf-8");
+			expect(md).toContain("# Test Worklog");
+			expect(md).toContain("Turn #17");
+		} finally {
+			rmSync(dir, { recursive: true, force: true });
+		}
+	});
+
+	it("auto-detects Muse optimized profile and future local/cloud models for subtle startup toast & /system viewer", () => {
+		const muse = detectModelProfile({
+			provider: "pgx",
+			id: "muse-glimmer-1.5",
+			contextWindow: 262_144,
+			reasoning: true,
+		});
+		expect(muse.tier).toBe("optimized");
+		expect(muse.displayName).toBe("Muse-Glimmer-1.5");
+		expect(muse.toastText).toContain("optimized for Muse-Glimmer-1.5");
+		expect(muse.toastText).toContain("/system");
+		expect(muse.arch?.hwPeakBandwidthGBs).toBe(273);
+
+		const qwen = detectModelProfile({ provider: "local", id: "Qwen3.8-27B-FP8", contextWindow: 131_072 });
+		expect(qwen.tier).toBe("supported");
+		expect(qwen.displayName).toBe("Qwen3.8-27B");
+
+		const futureLocal = detectModelProfile(
+			{ provider: "local", id: "org/llama-5-32b-instruct", contextWindow: 131_072, reasoning: true },
+			{ targetWeightBytes: 18 * 1024 ** 3, kvCacheFormat: "fp8" },
+		);
+		expect(futureLocal.tier).toBe("adaptive");
+		expect(futureLocal.displayName).toBe("llama-5-32b-instruct");
+		expect(futureLocal.capabilityNote).toContain("local weights");
+		expect(futureLocal.capabilityNote).toContain("reasoning");
+		expect(futureLocal.arch?.kvFormatLabel).toBe("FP8");
+
+		const cloud = detectModelProfile({ provider: "anthropic", id: "claude-sonnet-4-6", contextWindow: 200_000 });
+		expect(cloud.tier).toBe("adaptive");
+		expect(cloud.arch).toBeUndefined();
+		expect(cloud.toastText).toContain("detected claude-sonnet-4-6");
+
+		const none = detectModelProfile(undefined);
+		expect(none.tier).toBe("adaptive");
+		expect(none.toastText).toContain("/model");
+
+		const wrapped = formatSystemPromptLines(
+			"# Role\n\n- Keep answers concise and accurate when inspecting large codebases across multiple modules\n\n```ts\nconst x = 1;\n```",
+			36,
+		);
+		expect(wrapped[0]).toEqual({ text: "# Role", kind: "heading" });
+		expect(wrapped[1]).toEqual({ text: "", kind: "blank" });
+		expect(wrapped.filter((l) => l.kind === "bullet").length).toBeGreaterThanOrEqual(2);
+		expect(wrapped.some((l) => l.kind === "code" && l.text.includes("const x = 1;"))).toBe(true);
+		expect(formatSystemPromptLines("", 40)[0].text).toContain("empty");
+	});
+});

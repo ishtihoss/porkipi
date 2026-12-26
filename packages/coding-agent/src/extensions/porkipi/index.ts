@@ -9,8 +9,9 @@
  */
 
 import { execFile } from "node:child_process";
-import { existsSync, readFileSync, writeFileSync } from "node:fs";
-import { readdir, stat } from "node:fs/promises";
+import { existsSync, readFileSync, realpathSync, writeFileSync } from "node:fs";
+import { readdir, realpath, stat } from "node:fs/promises";
+import { homedir } from "node:os";
 import { join } from "node:path";
 import type { ThinkingLevel } from "@earendil-works/pi-agent-core";
 import {
@@ -52,7 +53,10 @@ import {
 	formatTurnSummaryLine,
 	formatWorklogTime,
 	inspectBashCommandMeta,
+	isNewerSemver,
 	normalizePorkiPiConfig,
+	PORKIPI_GITHUB_RELEASES_API,
+	PORKIPI_VERSION,
 	type PorkiPiConfig,
 	type ProviderTimingsRaw,
 	parseProviderTimings,
@@ -231,6 +235,19 @@ export default function porkipiExtension(pi: ExtensionAPI) {
 	let toastWidgetMounted = false;
 	let toastTimer: ReturnType<typeof setTimeout> | undefined;
 	let toastProfile: DetectedModelProfile | undefined;
+	let updateCheckTimer: ReturnType<typeof setInterval> | undefined;
+	let localUpdateAvailable = false;
+	let remoteUpdateTag: string | undefined;
+	let githubUpdateChecked = false;
+	let loggedUpdateNotice = false;
+	let currentBinaryRealpath: string | undefined;
+	try {
+		if (process.argv[1] && existsSync(process.argv[1])) {
+			currentBinaryRealpath = realpathSync(process.argv[1]);
+		}
+	} catch {
+		currentBinaryRealpath = undefined;
+	}
 	let toolSpinnerFrame = 0;
 	let toolProbeTimer: ReturnType<typeof setInterval> | undefined;
 	let toolProbeInFlight = false;
@@ -350,6 +367,95 @@ export default function porkipiExtension(pi: ExtensionAPI) {
 		if (compactTickTimer) {
 			clearInterval(compactTickTimer);
 			compactTickTimer = undefined;
+		}
+	};
+
+	const stopUpdateCheckTimer = () => {
+		if (updateCheckTimer) {
+			clearInterval(updateCheckTimer);
+			updateCheckTimer = undefined;
+		}
+	};
+
+	const getUpdateIndicatorLabel = (): string | undefined => {
+		if (remoteUpdateTag) return `new update available (${remoteUpdateTag})`;
+		if (localUpdateAvailable) return "new update available · restart";
+		return undefined;
+	};
+
+	const checkLocalReleaseUpdate = () => {
+		if (!currentBinaryRealpath || !currentBinaryRealpath.replace(/\\/g, "/").includes("/dist/releases/r-")) return;
+		const binLink =
+			process.env.PORKIPI_BIN_LINK ||
+			(existsSync("/opt/homebrew/bin/porkipi")
+				? "/opt/homebrew/bin/porkipi"
+				: join(homedir(), ".local", "bin", "porkipi"));
+		void realpath(binLink)
+			.then((installedPath) => {
+				if (installedPath && installedPath !== currentBinaryRealpath && !localUpdateAvailable) {
+					localUpdateAvailable = true;
+					if (!loggedUpdateNotice) {
+						loggedUpdateNotice = true;
+						recordWorklog(
+							"SESSION",
+							"New local PorkiPi release installed — restart session to use latest version",
+						);
+					}
+					requestRenderRef?.();
+				}
+			})
+			.catch(() => {
+				// Ignore missing or unreadable symlink
+			});
+	};
+
+	const checkGithubReleaseUpdate = (ctx: ExtensionContext) => {
+		if (githubUpdateChecked) return;
+		if (!ctx.hasUI || process.env.VITEST || process.env.PORKIPI_NO_UPDATE_CHECK === "1") return;
+		githubUpdateChecked = true;
+		const controller = new AbortController();
+		const timeout = setTimeout(() => controller.abort(), 3000);
+		if (typeof timeout.unref === "function") timeout.unref();
+		void fetch(PORKIPI_GITHUB_RELEASES_API, {
+			signal: controller.signal,
+			headers: {
+				Accept: "application/vnd.github+json",
+				"User-Agent": `porkipi/${PORKIPI_VERSION}`,
+			},
+		})
+			.then(async (res) => {
+				if (!res.ok) return;
+				const data = (await res.json()) as { tag_name?: unknown };
+				const tag = typeof data?.tag_name === "string" ? data.tag_name.trim() : undefined;
+				if (tag && isNewerSemver(tag, PORKIPI_VERSION)) {
+					remoteUpdateTag = tag;
+					if (!loggedUpdateNotice) {
+						loggedUpdateNotice = true;
+						recordWorklog(
+							"SESSION",
+							`New PorkiPi update available: ${tag} (running v${PORKIPI_VERSION}) — pull & run scripts/install-porkipi-release.mjs`,
+						);
+					}
+					requestRenderRef?.();
+				}
+			})
+			.catch(() => {
+				// Silent on offline / rate-limited environments
+			})
+			.finally(() => {
+				clearTimeout(timeout);
+			});
+	};
+
+	const startUpdateWatch = (ctx: ExtensionContext) => {
+		stopUpdateCheckTimer();
+		checkLocalReleaseUpdate();
+		checkGithubReleaseUpdate(ctx);
+		if (ctx.hasUI && !process.env.VITEST) {
+			updateCheckTimer = setInterval(() => {
+				checkLocalReleaseUpdate();
+			}, 60_000);
+			if (typeof updateCheckTimer.unref === "function") updateCheckTimer.unref();
 		}
 	};
 
@@ -961,6 +1067,10 @@ export default function porkipiExtension(pi: ExtensionAPI) {
 						thm.bold(thm.fg("accent", "PORKIPI")) + thm.fg("borderMuted", " // ") + thm.fg("muted", cwdText);
 					if (branch) pathBlock += thm.fg("mdLink", ` (${branch})`);
 					if (sessionName) pathBlock += thm.fg("dim", ` · ${sessionName}`);
+					const updateLabel = getUpdateIndicatorLabel();
+					if (updateLabel) {
+						pathBlock += thm.fg("borderMuted", " · ") + thm.bold(thm.fg("warning", updateLabel));
+					}
 
 					const line1 = renderLeftRight(pathBlock, buildPhaseBadge(), width);
 
@@ -1037,11 +1147,14 @@ export default function porkipiExtension(pi: ExtensionAPI) {
 							totalCost,
 						};
 					}
-					const { totalIn, totalOut, totalCacheRead, totalCost } = cachedTotals;
+					const { totalCost } = cachedTotals;
 
+					// Keep bottom bar strictly dynamic & high-signal (static config & cumulative totals live in /explain HUD)
 					const leftStats: string[] = [
-						thm.fg("borderMuted", "[") + thm.fg(barColor, bar) + thm.fg("borderMuted", "]"),
-						thm.fg(barColor, ctxDisplay),
+						thm.fg("borderMuted", "[") +
+							thm.fg(barColor, bar) +
+							thm.fg("borderMuted", "] ") +
+							thm.fg(barColor, ctxDisplay),
 					];
 					if (ctxTokens > 0) {
 						const activeArch = resolveModelArchSpec(
@@ -1055,30 +1168,34 @@ export default function porkipiExtension(pi: ExtensionAPI) {
 						if (activeArch) {
 							const kvMem = computeKvMemoryStats(activeArch, ctxTokens);
 							if (kvMem.kvTotalBytes > 0) {
-								leftStats.push(thm.fg("dim", `${formatMemBytes(kvMem.kvTotalBytes)} KV`));
+								leftStats.push(thm.fg("muted", `${formatMemBytes(kvMem.kvTotalBytes)} KV`));
 							}
 						}
 					}
-					if (config.autoCompactPercent > 0) {
-						leftStats.push(thm.fg("dim", `auto ${config.autoCompactPercent}%`));
-					}
-					if (totalIn > 0 || totalOut > 0) {
-						const ioParts = [`↑${formatTokens(totalIn)}`, `↓${formatTokens(totalOut)}`];
-						if (totalCacheRead > 0) ioParts.push(`R${formatTokens(totalCacheRead)}`);
-						leftStats.push(thm.fg("dim", ioParts.join(" ")));
-					}
-					if (telemetry.lastTurn?.bpeCharsPerToken !== undefined && telemetry.lastTurn.predictedTokens >= 16) {
-						leftStats.push(thm.fg("dim", `${telemetry.lastTurn.bpeCharsPerToken.toFixed(1)} ch/tok`));
+					const confPct =
+						telemetry.lastTurn?.meanTop1Prob !== undefined && (telemetry.lastTurn.entropyTokenCount ?? 0) >= 4
+							? Math.round(telemetry.lastTurn.meanTop1Prob * 100)
+							: telemetry.lastTurn?.meanEntropyBits !== undefined &&
+									(telemetry.lastTurn.entropyTokenCount ?? 0) >= 4
+								? Math.round(2 ** -telemetry.lastTurn.meanEntropyBits * 100)
+								: undefined;
+					if (confPct !== undefined) {
+						const clampedConf = Math.max(0, Math.min(100, confPct));
+						const confColor = clampedConf < 50 ? "warning" : clampedConf >= 75 ? "accent" : "muted";
+						leftStats.push(thm.fg(confColor, `conf ${clampedConf}%`));
 					}
 					if (
-						telemetry.lastTurn?.meanEntropyBits !== undefined &&
-						(telemetry.lastTurn.entropyTokenCount ?? 0) >= 4
+						telemetry.phase === "streaming" &&
+						telemetry.thinkingChars > 0 &&
+						telemetry.thinkingChars + telemetry.visibleChars > 0
 					) {
-						const h = telemetry.lastTurn.meanEntropyBits;
-						const hColor = h >= 1.5 ? "warning" : h <= 0.6 ? "accent" : "dim";
-						leftStats.push(thm.fg(hColor, `ent ${h.toFixed(2)}b`));
-					}
-					if (
+						const liveThinkPct = Math.round(
+							(telemetry.thinkingChars / (telemetry.thinkingChars + telemetry.visibleChars)) * 100,
+						);
+						if (liveThinkPct > 0) {
+							leftStats.push(thm.fg(liveThinkPct >= 75 ? "warning" : "muted", `think ${liveThinkPct}%`));
+						}
+					} else if (
 						telemetry.lastTurn &&
 						telemetry.lastTurn.reasoningTokens > 0 &&
 						telemetry.lastTurn.predictedTokens > 0
@@ -1086,13 +1203,10 @@ export default function porkipiExtension(pi: ExtensionAPI) {
 						const thinkPct = Math.round(
 							(telemetry.lastTurn.reasoningTokens / telemetry.lastTurn.predictedTokens) * 100,
 						);
-						leftStats.push(thm.fg(thinkPct >= 75 ? "warning" : "dim", `think ${thinkPct}%`));
+						leftStats.push(thm.fg(thinkPct >= 75 ? "warning" : "muted", `think ${thinkPct}%`));
 					}
 					if (totalCost > 0) {
 						leftStats.push(thm.fg("dim", `$${totalCost.toFixed(3)}`));
-					}
-					if (config.watchdog === "auto") {
-						leftStats.push(thm.fg("warning", "AUTO-GUARD"));
 					}
 
 					// Right side: active provider/model + thinking effort pill
@@ -1107,12 +1221,13 @@ export default function porkipiExtension(pi: ExtensionAPI) {
 
 					// Fit whole metric pills so narrow terminals drop trailing pills cleanly instead of chopping a metric mid-token
 					const maxLeftWidth = Math.max(12, width - visibleWidth(modelRight) - 2);
+					const sepStyled = thm.fg("borderMuted", " · ");
 					let fittedLeft = "";
 					let fittedWidth = 0;
 					for (let i = 0; i < leftStats.length; i++) {
 						const pill = leftStats[i];
-						const sep = i === 0 ? "" : " ";
-						const pw = visibleWidth(pill) + sep.length;
+						const sep = i === 0 ? "" : sepStyled;
+						const pw = visibleWidth(pill) + (i === 0 ? 0 : 3);
 						if (i > 0 && fittedWidth + pw > maxLeftWidth) break;
 						fittedLeft += sep + pill;
 						fittedWidth += pw;
@@ -1328,6 +1443,7 @@ export default function porkipiExtension(pi: ExtensionAPI) {
 			ctx.ui.setHiddenThinkingLabel("Reasoning hidden (Ctrl+T to expand)");
 			showStartupToast(ctx);
 		}
+		startUpdateWatch(ctx);
 	});
 
 	pi.on("model_select", (_event, ctx) => {
@@ -1369,6 +1485,7 @@ export default function porkipiExtension(pi: ExtensionAPI) {
 		stopTickTimer();
 		stopCompactTickTimer();
 		stopToolProbeTimer();
+		stopUpdateCheckTimer();
 		clearToastWidget();
 	});
 
@@ -2293,8 +2410,9 @@ export default function porkipiExtension(pi: ExtensionAPI) {
 				const hasWebFetch = active.includes("web_fetch");
 				const hasBrave = active.some((t) => t.includes("brave"));
 				const wlStats = getWorklogStore().getStorageStats();
+				const updateNote = getUpdateIndicatorLabel() ? ` · ${getUpdateIndicatorLabel()}` : "";
 				ctx.ui.notify(
-					`PORKIPI // hud=${config.hud ? "on" : "off"} · learn=${config.learn ? "on" : "off"} · ticker=${config.ticker ? "on" : "off"} · watchdog=${config.watchdog} · trim=${config.trimChars > 0 ? `${config.trimChars}c` : "off"} · compact=${config.autoCompactPercent > 0 ? `${config.autoCompactPercent}%` : "off"} · worklog=${formatBytesCompact(wlStats.totalBytes)} (${wlStats.archiveCount}/${WORKLOG_MAX_ARCHIVES} gz) · web_fetch=${hasWebFetch ? "on" : "off"} · brave=${hasBrave ? "on" : "off"} · ForcePush=Option+M`,
+					`PORKIPI v${PORKIPI_VERSION}${updateNote} // hud=${config.hud ? "on" : "off"} · learn=${config.learn ? "on" : "off"} · ticker=${config.ticker ? "on" : "off"} · watchdog=${config.watchdog} · trim=${config.trimChars > 0 ? `${config.trimChars}c` : "off"} · compact=${config.autoCompactPercent > 0 ? `${config.autoCompactPercent}%` : "off"} · worklog=${formatBytesCompact(wlStats.totalBytes)} (${wlStats.archiveCount}/${WORKLOG_MAX_ARCHIVES} gz) · web_fetch=${hasWebFetch ? "on" : "off"} · brave=${hasBrave ? "on" : "off"} · ForcePush=Option+M`,
 					"info",
 				);
 				return;
@@ -2482,6 +2600,10 @@ export default function porkipiExtension(pi: ExtensionAPI) {
 			return {
 				autoCompactPercent: config.autoCompactPercent,
 				keepRecentTokens: compactionLive.keepRecentTokens,
+				watchdogMode: config.watchdog,
+				sessionTotalIn: cachedTotals?.totalIn,
+				sessionTotalOut: cachedTotals?.totalOut,
+				sessionTotalCacheRead: cachedTotals?.totalCacheRead,
 				contextTokens: liveUsage?.tokens ?? telemetry.lastTurn?.contextTokens,
 				contextWindow: liveUsage?.contextWindow ?? telemetry.lastTurn?.contextWindow ?? ctx.model?.contextWindow,
 				lastCompaction,

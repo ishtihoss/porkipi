@@ -6,7 +6,7 @@ PorkiPi is a local coding agent that runs with the permissions of the user who l
 
 ### Built-in Local Hygiene
 - Tool-output disk spills (`porkipi-spill`) and Markdown worklog exports are created with restrictive `0600` file permissions and `0700` directories.
-- PorkiPi does not phone home, disable version-check pings to third-party servers, or transmit credentials anywhere beyond the explicitly configured provider endpoint in `~/.pi/agent/models.json`.
+- PorkiPi disables upstream `pi.dev` update pings and never transmits prompts, telemetry, or credentials anywhere beyond the explicitly configured provider endpoint in `~/.pi/agent/models.json`. In interactive TUI sessions, it performs a single non-blocking read-only check against GitHub's public `ishtihoss/porkipi` latest release endpoint to show a `new update available` badge (set `PORKIPI_NO_UPDATE_CHECK=1` to disable completely).
 - When running local inference servers (`mengine`, `vLLM`, `llama.cpp`) on a LAN GPU host such as an NVIDIA GB10, bind to `127.0.0.1` + SSH tunnel or enforce Bearer authentication on a private LAN/VPN interface — never expose unauthenticated inference ports to the public internet.
 
 ## Reporting a Vulnerability

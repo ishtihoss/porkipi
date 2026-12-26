@@ -7,6 +7,27 @@ import type { ThinkingLevel } from "@earendil-works/pi-agent-core";
 
 export type WatchdogMode = "warn" | "auto" | "off";
 
+export const PORKIPI_VERSION = "0.1.1";
+export const PORKIPI_GITHUB_RELEASES_API = "https://api.github.com/repos/ishtihoss/porkipi/releases/latest";
+
+/**
+ * Compare two semver tags (e.g., "v0.1.2" vs "0.1.1"). Returns true strictly when `candidate` > `current`.
+ */
+export function isNewerSemver(candidate: string | undefined, current: string): boolean {
+	if (!candidate) return false;
+	const parse = (raw: string): [number, number, number] | undefined => {
+		const m = /^v?(\d+)\.(\d+)\.(\d+)/.exec(raw.trim());
+		if (!m) return undefined;
+		return [Number(m[1]), Number(m[2]), Number(m[3])];
+	};
+	const a = parse(candidate);
+	const b = parse(current);
+	if (!a || !b) return false;
+	if (a[0] !== b[0]) return a[0] > b[0];
+	if (a[1] !== b[1]) return a[1] > b[1];
+	return a[2] > b[2];
+}
+
 export interface PorkiPiConfig {
 	/** Enable PorkiCoder Matrix local telemetry footer. */
 	hud: boolean;
@@ -1515,6 +1536,10 @@ export function resolveExplainTabId(topic?: string): ExplainTabId {
 export interface CompactionExplainInfo {
 	autoCompactPercent: number;
 	keepRecentTokens: number;
+	watchdogMode?: WatchdogMode;
+	sessionTotalIn?: number;
+	sessionTotalOut?: number;
+	sessionTotalCacheRead?: number;
 	contextTokens?: number;
 	contextWindow?: number;
 	lastCompaction?: {
@@ -1590,6 +1615,19 @@ export function buildExplainTabContent(
 			lines.push(
 				`Context Window    [${ctxBar}] ${formatCompactCount(m.contextTokens)}/${formatCompactCount(m.contextWindow)} (${ctxPct.toFixed(1)}%)`,
 			);
+		}
+		if (compactInfo && ((compactInfo.sessionTotalIn ?? 0) > 0 || (compactInfo.sessionTotalOut ?? 0) > 0)) {
+			const ioParts = [
+				`↑${formatCompactCount(compactInfo.sessionTotalIn ?? 0)} in`,
+				`↓${formatCompactCount(compactInfo.sessionTotalOut ?? 0)} out`,
+			];
+			if ((compactInfo.sessionTotalCacheRead ?? 0) > 0) {
+				ioParts.push(`R${formatCompactCount(compactInfo.sessionTotalCacheRead ?? 0)} cached`);
+			}
+			const autoStr =
+				compactInfo.autoCompactPercent > 0 ? `auto-compact ${compactInfo.autoCompactPercent}%` : "auto-compact off";
+			const wdStr = compactInfo.watchdogMode ? `watchdog ${compactInfo.watchdogMode}` : "";
+			lines.push(`Session Totals    ${ioParts.join(" · ")}   (${[autoStr, wdStr].filter(Boolean).join(" · ")})`);
 		}
 		const arch = resolveModelArchSpec(m.modelId, {
 			targetWeightBytes: m.targetWeightBytes,

@@ -26,7 +26,9 @@ import {
 	formatTurnSummaryLine,
 	formatWorklogTime,
 	inspectBashCommandMeta,
+	isNewerSemver,
 	normalizePorkiPiConfig,
+	PORKIPI_VERSION,
 	parseProviderTimings,
 	parsePsDescendants,
 	parseThinkingPrefix,
@@ -797,5 +799,41 @@ describe("PorkiPi PGX / Muse extension helpers", () => {
 		expect(wrapped.filter((l) => l.kind === "bullet").length).toBeGreaterThanOrEqual(2);
 		expect(wrapped.some((l) => l.kind === "code" && l.text.includes("const x = 1;"))).toBe(true);
 		expect(formatSystemPromptLines("", 40)[0].text).toContain("empty");
+
+		// Semver update check helper + Session Totals in /explain 2:Turn HUD
+		expect(PORKIPI_VERSION).toMatch(/^\d+\.\d+\.\d+/);
+		expect(isNewerSemver("v0.1.2", "0.1.1")).toBe(true);
+		expect(isNewerSemver("v0.2.0", "0.1.1")).toBe(true);
+		expect(isNewerSemver("v1.0.0", "0.9.9")).toBe(true);
+		expect(isNewerSemver("v0.1.1", "0.1.1")).toBe(false);
+		expect(isNewerSemver("v0.1.0", "0.1.1")).toBe(false);
+		expect(isNewerSemver(undefined, "0.1.1")).toBe(false);
+		expect(isNewerSemver("invalid", "0.1.1")).toBe(false);
+
+		const turnHud = buildExplainTabContent(
+			"turn",
+			{
+				modelId: "gb10/muse-glimmer-1.5",
+				promptNew: 40,
+				promptReused: 59_000,
+				predictedTokens: 300,
+				reasoningTokens: 120,
+				answerTokens: 180,
+				decodeTokPerSec: 34.2,
+				contextTokens: 60_000,
+				contextWindow: 262_144,
+			},
+			{
+				autoCompactPercent: 50,
+				keepRecentTokens: 20_000,
+				watchdogMode: "warn",
+				sessionTotalIn: 4_700_000,
+				sessionTotalOut: 59_000,
+				sessionTotalCacheRead: 913_000,
+			},
+		);
+		expect(turnHud.lines.join("\n")).toContain("Session Totals");
+		expect(turnHud.lines.join("\n")).toContain("auto-compact 50%");
+		expect(turnHud.lines.join("\n")).toContain("watchdog warn");
 	});
 });

@@ -44,7 +44,7 @@ Every time your local GPU runs a turn, PorkiPi measures and narrates the real ph
 
 ### 1. Math & Systems Engineering X-Ray (`/explain math`) + Subtle Startup Toast
 
-Shows the subtle auto-dismissing model-detection toast (`optimized for Muse-Glimmer-1.5`), live Roofline GB/s bandwidth utilization, exact hybrid KV memory (`2·L·H_kv·d·N·b`), DFlash-2 geometric acceptance `α` + empirical slot survival, BPE compression (`ch/tok`), and GPU softmax entropy (`ent`).
+Shows the subtle auto-dismissing model-detection toast (`optimized for Muse-Glimmer-1.5`), live Roofline GB/s bandwidth utilization, exact hybrid KV memory (`2·L·H_kv·d·N·b`), DFlash-2 geometric acceptance `α` + empirical slot survival, BPE compression (`chars/tok`), and live model confidence (`conf %`) / GPU softmax entropy (`H`, `H2`).
 
 ![PorkiPi Math & Systems Engineering X-Ray HUD](docs/assets/hud-math-xray.png)
 
@@ -69,8 +69,8 @@ Auto-compacts cleanly at 50% of the context bar (with a live multi-stage progres
 | **Roofline Memory Bandwidth (`BW %`, `GB/s`, `AI`)** | Footer + `/explain math` | Why single-batch LLM decode is memory-bandwidth bound (`(weights + KV) × pass/s`), while prefill is Tensor Core compute bound (`2 · P · tok/s`). |
 | **Hybrid KV Cache RAM (`MiB KV`, `KV %`)** | Footer + `/explain kv` & `math` | Exact `2 · L · H_kv · d · N · b` memory across full-attention + sliding-window (SWA) layers, NVFP4 compression ratio vs. BF16, and why fixed system prompts keep 95–99% KV reuse. |
 | **Speculative Decoding (`DFLASH`, `α`, slot curve)** | Footer + `/explain dflash` & `math` | Lossless draft-and-verify mathematics via 24-iteration bisection of `E[tok/pass] = (1 − α^(k+1)) / (1 − α)` and empirical per-slot survival. |
-| **BPE Efficiency (`ch/tok`)** | Footer + `/explain math` | Real `chars/tok` compression against provider token counts (prose ~4.2 vs. dense code/JSON ~2.8–3.4). |
-| **Token Entropy & Confidence (`ent`, `H`, `PPL`, `H2`)** | Footer + `/explain math` | Shannon entropy `H = −Σ p log2 p` (from OpenAI `top_logprobs`) or zero-overhead GPU softmax surprisal `H = −log2 p` + Rényi-2 collision entropy `H2` from `mengine`. |
+| **BPE Efficiency (`chars/tok`)** | `/explain math` & `/worklog` | Real `chars/tok` compression against provider token counts (prose ~4.2 vs. dense code/JSON ~2.8–3.4). |
+| **Token Confidence & Entropy (`conf %`, `H`, `PPL`, `H2`)** | Footer (`conf %`) + `/explain math` | Live token confidence percentage in the footer plus full Shannon entropy `H = −Σ p log2 p` / GPU softmax surprisal `H = −log2 p` and Rényi-2 collision entropy `H2` in `/explain math`. |
 | **Chronological Worklog (`/worklog`)** | `/explain` Tab 1 (default) | Timestamped live feed of every Prefill, Think, Stream, Tool, Compaction, and educational micro-lesson — persisted to disk with automatic 1 MB gzip rotation (~2 MB hard cap) + lossless daily rollups. |
 | **Live Compaction Progress & Auto-Resume** | Bottom widget + `/explain compact` | Auto-compacts at 50% of the context bar (configurable), renders a live multi-stage progress bar (`Prefill → Reasoning → Writing → Saving`), and automatically resumes interrupted autonomous tool loops. |
 | **Live Tool & Process Heartbeat** | Bottom `porkipi-tool` widget | Streams stdout/stderr tails, parses NDJSON/`stream-json`, detects buffered pipes (`\| tail`), tracks child process CPU/RSS via `ps`, and reports recently modified workspace files. |

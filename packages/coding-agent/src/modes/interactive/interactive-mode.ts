@@ -2541,6 +2541,9 @@ export class InteractiveMode {
 					}
 				})();
 			},
+			stageBackgroundCompaction: () => this.session.stageBackgroundCompaction(),
+			abortBackgroundCompaction: () => this.session.abortBackgroundCompaction(),
+			getStagedCompactionStatus: () => this.session.getStagedCompactionStatus(),
 			getSystemPrompt: () => this.session.systemPrompt,
 		});
 
@@ -3488,7 +3491,12 @@ export class InteractiveMode {
 				await this.handleModelCommand(searchTerm || undefined);
 				return;
 			}
-			if (text === "/thinking" || text.startsWith("/thinking ") || text === "/effort" || text.startsWith("/effort ")) {
+			if (
+				text === "/thinking" ||
+				text.startsWith("/thinking ") ||
+				text === "/effort" ||
+				text.startsWith("/effort ")
+			) {
 				const spaceIdx = text.indexOf(" ");
 				const searchTerm = spaceIdx !== -1 ? text.slice(spaceIdx + 1).trim() : undefined;
 				this.editor.setText("");

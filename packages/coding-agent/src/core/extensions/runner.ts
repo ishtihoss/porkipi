@@ -382,6 +382,15 @@ export class ExtensionRunner {
 	private hasPendingMessagesFn: () => boolean = () => false;
 	private getContextUsageFn: () => ContextUsage | undefined = () => undefined;
 	private compactFn: (options?: CompactOptions) => void = () => {};
+	private stageBackgroundCompactionFn: () => Promise<boolean> = async () => false;
+	private abortBackgroundCompactionFn: () => void = () => {};
+	private getStagedCompactionStatusFn: () => {
+		staged: boolean;
+		inFlight: boolean;
+		firstKeptEntryId?: string;
+		summarizedEntries?: number;
+		tokensAtStage?: number;
+	} = () => ({ staged: false, inFlight: false });
 	private getSystemPromptFn: () => string = () => "";
 	private getSystemPromptOptionsFn: () => BuildSystemPromptOptions = () =>
 		normalizeBuildSystemPromptOptions({ cwd: this.cwd });
@@ -461,6 +470,10 @@ export class ExtensionRunner {
 		this.shutdownHandler = contextActions.shutdown;
 		this.getContextUsageFn = contextActions.getContextUsage;
 		this.compactFn = contextActions.compact;
+		this.stageBackgroundCompactionFn = contextActions.stageBackgroundCompaction ?? (async () => false);
+		this.abortBackgroundCompactionFn = contextActions.abortBackgroundCompaction ?? (() => {});
+		this.getStagedCompactionStatusFn =
+			contextActions.getStagedCompactionStatus ?? (() => ({ staged: false, inFlight: false }));
 		this.getSystemPromptFn = contextActions.getSystemPrompt;
 		this.getSystemPromptOptionsFn =
 			contextActions.getSystemPromptOptions ?? (() => normalizeBuildSystemPromptOptions({ cwd: this.cwd }));
@@ -967,6 +980,26 @@ export class ExtensionRunner {
 			compact: (options) => {
 				runner.assertActive();
 				runner.compactFn(options);
+			},
+			stageBackgroundCompaction: () => {
+				runner.assertActive();
+				return runner.stageBackgroundCompactionFn();
+			},
+			abortBackgroundCompaction: () => {
+				try {
+					runner.assertActive();
+				} catch {
+					return;
+				}
+				runner.abortBackgroundCompactionFn();
+			},
+			getStagedCompactionStatus: () => {
+				try {
+					runner.assertActive();
+				} catch {
+					return { staged: false, inFlight: false };
+				}
+				return runner.getStagedCompactionStatusFn();
 			},
 			getSystemPrompt: () => {
 				runner.assertActive();

@@ -342,6 +342,14 @@ export interface ContextUsage {
 	percent: number | null;
 }
 
+export interface StagedCompactionStatus {
+	staged: boolean;
+	inFlight: boolean;
+	firstKeptEntryId?: string;
+	summarizedEntries?: number;
+	tokensAtStage?: number;
+}
+
 export interface CompactOptions {
 	customInstructions?: string;
 	onComplete?: (result: CompactionResult) => void;
@@ -391,6 +399,12 @@ export interface ExtensionContext {
 	getContextUsage(): ContextUsage | undefined;
 	/** Trigger compaction without awaiting completion. */
 	compact(options?: CompactOptions): void;
+	/** Silently pre-stage older turns in the background while idle (aborts immediately on user input). */
+	stageBackgroundCompaction?(): Promise<boolean>;
+	/** Immediately abort any in-flight background compaction staging without discarding completed stages. */
+	abortBackgroundCompaction?(): void;
+	/** Inspect current background compaction staging status. */
+	getStagedCompactionStatus?(): StagedCompactionStatus;
 	/** Get the current effective system prompt. */
 	getSystemPrompt(): string;
 }
@@ -2311,6 +2325,9 @@ export interface ExtensionContextActions {
 	shutdown: () => void;
 	getContextUsage: () => ContextUsage | undefined;
 	compact: (options?: CompactOptions) => void;
+	stageBackgroundCompaction?: () => Promise<boolean>;
+	abortBackgroundCompaction?: () => void;
+	getStagedCompactionStatus?: () => StagedCompactionStatus;
 	getSystemPrompt: () => string;
 	getSystemPromptOptions?: () => BuildSystemPromptOptions;
 	/** Backs `ExtensionToolContext.executeTool()`. Without it, nested calls fail. */

@@ -54,9 +54,9 @@ Default Tab 1 (`1:Worklog`) records every Prefill, Thinking, Streaming, Tool, Tu
 
 ![PorkiPi Worklog & Live Bash Heartbeat](docs/assets/hud-worklog-live.png)
 
-### 3. Live 50% Auto-Compaction Progress Bar + `/system` Prompt X-Ray
+### 3. Live 70% Auto-Compaction Progress Bar + `/system` Prompt X-Ray
 
-Auto-compacts cleanly at 50% of the context bar (with a live multi-stage progress bar and auto-resume), while `/system` lets you inspect the exact fixed system prompt, token footprint, and bound tools without breaking 95–99% KV prefix caching.
+Silently pre-stages older turns while idle at 55% and auto-compacts cleanly at 70% of the context bar (with a live multi-stage progress bar and auto-resume), while `/system` lets you inspect the exact fixed system prompt, token footprint, and bound tools without breaking 95–99% KV prefix caching.
 
 ![PorkiPi Live Compaction & System Prompt X-Ray](docs/assets/hud-compact-and-system.png)
 
@@ -72,7 +72,7 @@ Auto-compacts cleanly at 50% of the context bar (with a live multi-stage progres
 | **BPE Efficiency (`chars/tok`)** | `/explain math` & `/worklog` | Real `chars/tok` compression against provider token counts (prose ~4.2 vs. dense code/JSON ~2.8–3.4). |
 | **Token Confidence & Entropy (`conf %`, `H`, `PPL`, `H2`)** | Footer (`conf %`) + `/explain math` | Live token confidence percentage in the footer plus full Shannon entropy `H = −Σ p log2 p` / GPU softmax surprisal `H = −log2 p` and Rényi-2 collision entropy `H2` in `/explain math`. |
 | **Chronological Worklog (`/worklog`)** | `/explain` Tab 1 (default) | Timestamped live feed of every Prefill, Think, Stream, Tool, Compaction, and educational micro-lesson — persisted to disk with automatic 1 MB gzip rotation (~2 MB hard cap) + lossless daily rollups. |
-| **Live Compaction Progress & Auto-Resume** | Bottom widget + `/explain compact` | Auto-compacts at 50% of the context bar (configurable), renders a live multi-stage progress bar (`Prefill → Reasoning → Writing → Saving`), and automatically resumes interrupted autonomous tool loops. |
+| **Live Compaction Progress & Auto-Resume** | Bottom widget + `/explain compact` | Pre-stages older turns while idle at 55% and auto-compacts at 70% of the context bar (configurable), renders a live multi-stage progress bar (`Prefill → Reasoning → Writing → Saving`), and automatically resumes interrupted autonomous tool loops. |
 | **Live Tool & Process Heartbeat** | Bottom `porkipi-tool` widget | Streams stdout/stderr tails, parses NDJSON/`stream-json`, detects buffered pipes (`\| tail`), tracks child process CPU/RSS via `ps`, and reports recently modified workspace files. |
 | **System Prompt X-Ray (`/system`)** | Scrollable Matrix overlay | Inspects the exact active system prompt, character/token footprint, % of context window, and bound tools without breaking KV prefix caching. |
 
@@ -128,7 +128,7 @@ porkipi
 |---|---|
 | `/explain` (`/xray`, `/learn`) | Open the 9-tab interactive LLM X-Ray (`1:Worklog`, `2:Turn`, `3:KV`, `4:Speed`, `5:DFlash`, `6:Think`, `7:Context`, `8:Compact`, `9:Math`). |
 | `/worklog [all\|recent\|daily\|export]` | Jump straight to the timestamped worklog (`s` toggles Session / Recent / Daily rollups, `e` exports Markdown). |
-| `/system [edit\|append\|set\|save\|reset]` (`/sysprompt`) | View, edit (`e`), append custom instructions (`a`), persist as default (`s`), or reset (`r`) the active system prompt, with token footprint and bound tools (`t`). |
+| `/system [edit\|external\|append\|set\|save\|reload\|path\|reset]` (`/sysprompt`) | Opens a live multi-line editor directly (`Enter` newline, `Ctrl+S` save default to `~/.pi/agent/porkipi-system-prompt.md`, `Alt+Enter` session-only, `Ctrl+G` `$EDITOR`, `Ctrl+R` default, `Ctrl+O` tools). |
 | `/compact [instructions]` | Manually compact context with a live multi-stage progress bar and automatic resume. |
 | `/prune` | Visualize per-turn token weight bars and cleanly branch/rewind before bloated tool outputs. |
 | `/model` / `/effort` | Interactive selectors for model and reasoning effort (`off`, `minimal`, `low`, `medium`, `high`, `xhigh`). |

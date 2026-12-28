@@ -67,16 +67,22 @@ import { type BashResult, executeBashWithOperations } from "./bash-executor.ts";
 import { generateBugReportSummary } from "./bug-report.ts";
 import type { CacheWarmer, CacheWarmingStatus } from "./cache-warmer.ts";
 import {
+	buildStagedCompactionCheckpoint,
 	type CompactionPreparation,
 	type CompactionResult,
 	calculateContextTokens,
 	collectEntriesForBranchSummary,
 	compact,
+	computeMaxInstantStagedDeltaTokens,
 	estimateContextTokens,
 	estimateProjectedContextTokens,
 	estimateTokens,
 	generateBranchSummary,
+	isLocalOpenAiSummarizationModel,
 	prepareCompaction,
+	prepareCompactionForStaging,
+	resolveCompactionWithStage,
+	type StagedCompactionCheckpoint,
 	shouldCompact,
 } from "./compaction/index.ts";
 import { DEFAULT_THINKING_LEVEL, THINKING_LEVEL_OPTIONS } from "./defaults.ts";
@@ -460,6 +466,8 @@ export class AgentSession {
 	// Compaction state
 	private _compactionAbortController: AbortController | undefined = undefined;
 	private _autoCompactionAbortController: AbortController | undefined = undefined;
+	private _bgCompactionAbortController: AbortController | undefined = undefined;
+	private _stagedCompaction: StagedCompactionCheckpoint | undefined = undefined;
 	private _overflowRecoveryAttempted = false;
 
 	// Branch summarization state
@@ -641,13 +649,25 @@ export class AgentSession {
 		thinkingLevel: ThinkingLevel;
 	}> {
 		// Route a virtual model first: summaries size their input and output from the model they get.
-		const { model, thinkingLevel } = isVirtualModel(selectedModel)
+		const resolved = isVirtualModel(selectedModel)
 			? await this._modelRuntime.resolveModel(selectedModel, convertToLlm(this.messages), {
 					reason: "direct",
 					thinkingLevel: this.thinkingLevel,
 					signal,
 				})
 			: { model: selectedModel, thinkingLevel: this.thinkingLevel };
+		const model = resolved.model;
+		// Disable <think> completely ("off" -> reasoning_effort="none" / enable_thinking=false) on
+		// local/LAN OpenAI-compatible engines (e.g. PGX mengine) during summarization, and clamp
+		// medium/high/xhigh/max to "low" on cloud APIs so summarization never burns excessive reasoning tokens.
+		const thinkingLevel: ThinkingLevel = isLocalOpenAiSummarizationModel(model)
+			? "off"
+			: resolved.thinkingLevel === "medium" ||
+					resolved.thinkingLevel === "high" ||
+					resolved.thinkingLevel === "xhigh" ||
+					resolved.thinkingLevel === "max"
+				? "low"
+				: resolved.thinkingLevel;
 		if (this.agent.streamFunction === streamSimple) {
 			return { ...(await this._getRequiredRequestAuth(model, signal)), thinkingLevel };
 		}
@@ -1532,6 +1552,7 @@ export class AgentSession {
 	 */
 	dispose(): void {
 		try {
+			this.clearStagedCompaction();
 			this.abortRetry();
 			this.abortCompaction();
 			this.abortBranchSummary();
@@ -2256,6 +2277,7 @@ export class AgentSession {
 	 * @throws Error if no model selected or no API key available (when not streaming)
 	 */
 	async prompt(text: string, options?: PromptOptions): Promise<void> {
+		this.abortBackgroundCompaction();
 		if (this._isEmittingAgentSettled) {
 			this._deferredSettledActions.push(async () => await this.prompt(text, options));
 			return;
@@ -2486,6 +2508,7 @@ export class AgentSession {
 		images?: ImageContent[],
 		options?: { source?: InputSource },
 	): Promise<QueuedInputDisposition> {
+		this.abortBackgroundCompaction();
 		return this._queueUserInput(text, images, "steer", options?.source ?? "interactive");
 	}
 
@@ -2502,6 +2525,7 @@ export class AgentSession {
 		images?: ImageContent[],
 		options?: { source?: InputSource },
 	): Promise<QueuedInputDisposition> {
+		this.abortBackgroundCompaction();
 		return this._queueUserInput(text, images, "followUp", options?.source ?? "interactive");
 	}
 
@@ -2582,6 +2606,7 @@ export class AgentSession {
 		message: Pick<CustomMessage<T>, "customType" | "content" | "display" | "details">,
 		options?: { triggerTurn?: boolean; deliverAs?: "steer" | "followUp" | "nextTurn" },
 	): Promise<void> {
+		this.abortBackgroundCompaction();
 		const appMessage = {
 			role: "custom" as const,
 			customType: message.customType,
@@ -2995,6 +3020,113 @@ export class AgentSession {
 	// Compaction
 	// =========================================================================
 
+	/**
+	 * Immediately abort any in-flight idle background compaction staging without discarding an
+	 * already-completed staged checkpoint. Called synchronously when user input or a new turn begins.
+	 */
+	abortBackgroundCompaction(): void {
+		if (this._bgCompactionAbortController) {
+			this._bgCompactionAbortController.abort();
+			this._bgCompactionAbortController = undefined;
+		}
+	}
+
+	/**
+	 * Abort any in-flight background staging AND discard any cached staged checkpoint.
+	 * Called whenever branch history is mutated by compaction, tree navigation, or session disposal.
+	 */
+	clearStagedCompaction(): void {
+		this.abortBackgroundCompaction();
+		this._stagedCompaction = undefined;
+	}
+
+	/** Read-only status of idle background compaction staging. */
+	getStagedCompactionStatus(): {
+		staged: boolean;
+		inFlight: boolean;
+		firstKeptEntryId?: string;
+		summarizedEntries?: number;
+		tokensAtStage?: number;
+	} {
+		return {
+			staged: this._stagedCompaction !== undefined,
+			inFlight: this._bgCompactionAbortController !== undefined,
+			firstKeptEntryId: this._stagedCompaction?.firstKeptEntryId,
+			summarizedEntries: this._stagedCompaction?.summarizedEntryIds.length,
+			tokensAtStage: this._stagedCompaction?.tokensAtStage,
+		};
+	}
+
+	/**
+	 * Silently pre-summarize settled older turns in the background while the session is idle
+	 * (e.g., at 55% context while the user reads or types). Never mutates `sessionManager` or locks UI,
+	 * and aborts immediately (`< 1 ms`) if the user presses Enter or starts any operation.
+	 *
+	 * @returns `true` if a new or updated background checkpoint was staged, `false` if skipped or aborted.
+	 */
+	async stageBackgroundCompaction(): Promise<boolean> {
+		if (
+			!this.isIdle ||
+			this.pendingMessageCount > 0 ||
+			this._promptPreflightCount > 0 ||
+			this.isCompacting ||
+			this._bgCompactionAbortController !== undefined
+		) {
+			return false;
+		}
+		const model = this.model;
+		if (!model) return false;
+
+		const settings = this.settingsManager.getCompactionSettings(model);
+		const maxInstantDelta = computeMaxInstantStagedDeltaTokens(model.contextWindow);
+		const pathEntries = this.sessionManager.getBranch();
+		const plan = prepareCompactionForStaging(pathEntries, settings, this._stagedCompaction, maxInstantDelta);
+		if (!plan || plan === "already_fresh") {
+			return false;
+		}
+
+		const abortController = new AbortController();
+		this._bgCompactionAbortController = abortController;
+		try {
+			const request = await this._getSummarizationRequestAuth(model, abortController.signal);
+			if (abortController.signal.aborted || !this.isIdle || this.pendingMessageCount > 0) {
+				return false;
+			}
+			const result = await compact(
+				plan.preparation,
+				request.model,
+				request.apiKey,
+				request.headers,
+				undefined,
+				abortController.signal,
+				request.thinkingLevel,
+				this.agent.streamFunction,
+				request.env,
+				{ enabled: false, maxRetries: 0, baseDelayMs: 0 },
+				undefined,
+				undefined,
+			);
+			if (abortController.signal.aborted || !this.isIdle || this.pendingMessageCount > 0 || this.isCompacting) {
+				return false;
+			}
+			const candidate = buildStagedCompactionCheckpoint(plan, result);
+			// Verify the branch prefix did not diverge while the background LLM call was running.
+			const currentBranch = this.sessionManager.getBranch();
+			if (!resolveCompactionWithStage(currentBranch, settings, candidate, maxInstantDelta)) {
+				return false;
+			}
+			this._stagedCompaction = candidate;
+			return true;
+		} catch {
+			// Background staging is purely opportunistic: aborts and transient errors stay completely silent.
+			return false;
+		} finally {
+			if (this._bgCompactionAbortController === abortController) {
+				this._bgCompactionAbortController = undefined;
+			}
+		}
+	}
+
 	/** Generate Pi's built-in compaction summary for manual and automatic compaction. */
 	private async _runDefaultCompaction(
 		preparation: CompactionPreparation,
@@ -3003,16 +3135,58 @@ export class AgentSession {
 		signal: AbortSignal,
 		reason: "manual" | "threshold" | "overflow",
 	): Promise<CompactionResult> {
+		this.abortBackgroundCompaction();
+		let effectivePreparation = preparation;
+		if (!customInstructions && this._stagedCompaction) {
+			// Overflow recovery must always shrink to the fresh cut point (never take an instant swap
+			// that could retain a large post-stage tail), while still reusing staged summary as a delta base.
+			const maxInstantDelta = reason === "overflow" ? -1 : computeMaxInstantStagedDeltaTokens(model.contextWindow);
+			const stagedResolution = resolveCompactionWithStage(
+				this.sessionManager.getBranch(),
+				preparation.settings,
+				this._stagedCompaction,
+				maxInstantDelta,
+			);
+			if (!stagedResolution) {
+				// Branch diverged; discard stale checkpoint.
+				this._stagedCompaction = undefined;
+			} else if (stagedResolution.kind === "instant") {
+				if (this._extensionRunner.hasHandlers("session_compact_progress") && !signal.aborted) {
+					await this._extensionRunner
+						.emit({
+							type: "session_compact_progress",
+							reason,
+							phase: "saving",
+							tokensBefore: preparation.tokensBefore,
+							keepRecentTokens: preparation.settings.keepRecentTokens,
+							messagesCount: 0,
+							passIndex: 1,
+							totalPasses: 1,
+							thinkingChars: 0,
+							summaryChars: stagedResolution.result.summary.length,
+							currentSection: "Staged checkpoint",
+							elapsedMs: 0,
+						})
+						.catch(() => {});
+				}
+				return stagedResolution.result;
+			} else {
+				effectivePreparation = stagedResolution.plan.preparation;
+			}
+		}
 		// Resolve the request only when Pi summarizes itself: routing may call models or fail.
 		const request = await this._getSummarizationRequestAuth(model, signal);
 		const hasProgressListeners = this._extensionRunner.hasHandlers("session_compact_progress");
 		const startedAt = Date.now();
 		const totalPasses =
-			preparation.isSplitTurn && preparation.turnPrefixMessages.length > 0 && preparation.messagesToSummarize.length > 0
+			effectivePreparation.isSplitTurn &&
+			effectivePreparation.turnPrefixMessages.length > 0 &&
+			effectivePreparation.messagesToSummarize.length > 0
 				? 2
 				: 1;
-		const messagesCount = preparation.messagesToSummarize.length + preparation.turnPrefixMessages.length;
-		const keepRecentTokens = preparation.settings.keepRecentTokens;
+		const messagesCount =
+			effectivePreparation.messagesToSummarize.length + effectivePreparation.turnPrefixMessages.length;
+		const keepRecentTokens = effectivePreparation.settings.keepRecentTokens;
 		let passIndex = 1;
 		let phase: SessionCompactProgressEvent["phase"] = "prefill";
 		let thinkingChars = 0;
@@ -3104,7 +3278,7 @@ export class AgentSession {
 		}
 
 		const result = await compact(
-			preparation,
+			effectivePreparation,
 			request.model,
 			request.apiKey,
 			request.headers,
@@ -3119,7 +3293,22 @@ export class AgentSession {
 		);
 		if (hasProgressListeners && !signal.aborted) {
 			phase = "saving";
-			emitProgress(true);
+			await this._extensionRunner
+				.emit({
+					type: "session_compact_progress",
+					reason,
+					phase,
+					tokensBefore: preparation.tokensBefore,
+					keepRecentTokens,
+					messagesCount,
+					passIndex,
+					totalPasses,
+					thinkingChars,
+					summaryChars,
+					currentSection,
+					elapsedMs: Date.now() - startedAt,
+				})
+				.catch(() => {});
 		}
 		return result;
 	}
@@ -3227,6 +3416,7 @@ export class AgentSession {
 				throw new Error("Compaction cancelled");
 			}
 
+			this.clearStagedCompaction();
 			this.sessionManager.appendCompaction(summary, firstKeptEntryId, tokensBefore, details, fromExtension, usage);
 			const newEntries = this.sessionManager.getEntries();
 			this._refreshFinalizedContext();
@@ -3295,6 +3485,7 @@ export class AgentSession {
 	 * Cancel in-progress compaction (manual or auto).
 	 */
 	abortCompaction(): void {
+		this.abortBackgroundCompaction();
 		this._compactionAbortController?.abort();
 		this._autoCompactionAbortController?.abort();
 	}
@@ -3553,6 +3744,7 @@ export class AgentSession {
 			}
 			abortController.signal.throwIfAborted();
 
+			this.clearStagedCompaction();
 			this.sessionManager.appendCompaction(summary, firstKeptEntryId, tokensBefore, details, fromExtension, usage);
 			const newEntries = this.sessionManager.getEntries();
 			this._refreshFinalizedContext();
@@ -3846,6 +4038,9 @@ export class AgentSession {
 						}
 					})();
 				},
+				stageBackgroundCompaction: () => this.stageBackgroundCompaction(),
+				abortBackgroundCompaction: () => this.abortBackgroundCompaction(),
+				getStagedCompactionStatus: () => this.getStagedCompactionStatus(),
 				getSystemPrompt: () => this.systemPrompt,
 				getSystemPromptOptions: () => this._currentBaseSystemPromptOptions(),
 				executeTool: (callerId, name, args, options) => this._executeNestedToolCall(callerId, name, args, options),
@@ -4048,6 +4243,7 @@ export class AgentSession {
 		if (this.isCompacting) {
 			throw new Error("Wait for compaction to finish before reloading.");
 		}
+		this.clearStagedCompaction();
 
 		const oldRunner = this._extensionRunner;
 		const previousFlagValues = oldRunner.getFlagValues();
@@ -4353,6 +4549,7 @@ export class AgentSession {
 		targetId: string,
 		options: { summarize?: boolean; customInstructions?: string; replaceInstructions?: boolean; label?: string } = {},
 	): Promise<{ editorText?: string; cancelled: boolean; aborted?: boolean; summaryEntry?: BranchSummaryEntry }> {
+		this.clearStagedCompaction();
 		if (this.isStreaming || this._promptPreflightCount > 0) {
 			throw new Error("Wait for the current response to finish before navigating the session tree.");
 		}

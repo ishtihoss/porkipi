@@ -125,6 +125,18 @@ const APP_KEYBINDINGS = {
 		defaultKeys: "ctrl+s",
 		description: "Save model selection",
 	},
+	"app.system.save": {
+		defaultKeys: "ctrl+s",
+		description: "Save and apply system prompt as default",
+	},
+	"app.system.applySession": {
+		defaultKeys: ["ctrl+enter", "alt+enter"],
+		description: "Apply system prompt for this session only",
+	},
+	"app.system.reset": {
+		defaultKeys: "ctrl+r",
+		description: "Load built-in default system prompt into editor",
+	},
 	"app.models.enableAll": {
 		defaultKeys: "ctrl+a",
 		description: "Enable all models",

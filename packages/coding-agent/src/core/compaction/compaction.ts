@@ -35,6 +35,7 @@ import {
 } from "../session-manager.ts";
 import { combineUsage } from "../usage-totals.ts";
 import {
+	cloneFileOps,
 	computeFileLists,
 	createFileOps,
 	extractFileOpsFromMessage,
@@ -42,6 +43,7 @@ import {
 	formatFileOperations,
 	SUMMARIZATION_SYSTEM_PROMPT,
 	serializeConversation,
+	stripFormattedFileOperations,
 } from "./utils.ts";
 
 // ============================================================================
@@ -594,6 +596,40 @@ export function getSummarizationFailure(response: AssistantMessage, label: strin
 	return undefined;
 }
 
+const LOCAL_OPENAI_PROVIDERS = new Set(["pgx", "ollama", "llama.cpp", "vllm", "lmstudio"]);
+
+/**
+ * Whether `model` targets a local/LAN OpenAI-compatible inference engine (e.g. PGX mengine,
+ * llama.cpp, vLLM, Ollama) where greedy `temperature: 0`, disabled `<think>`, and a 16384 output
+ * cap are safe and significantly faster during summarization. Cloud reasoning models (e.g. OpenAI
+ * `o1`/`o3`/`gpt-5` or Anthropic extended thinking) reject forced `temperature: 0`.
+ */
+export function isLocalOpenAiSummarizationModel(model: Model<any>): boolean {
+	if (LOCAL_OPENAI_PROVIDERS.has(model.provider)) return true;
+	if (model.api !== "openai-completions" || !model.baseUrl) return false;
+	try {
+		const host = new URL(model.baseUrl).hostname.toLowerCase();
+		if (
+			host === "localhost" ||
+			host === "127.0.0.1" ||
+			host === "::1" ||
+			host === "[::1]" ||
+			host.endsWith(".local")
+		) {
+			return true;
+		}
+		if (host.startsWith("10.") || host.startsWith("192.168.")) return true;
+		const match172 = /^172\.(\d+)\./.exec(host);
+		if (match172) {
+			const octet = Number.parseInt(match172[1], 10);
+			if (octet >= 16 && octet <= 31) return true;
+		}
+		return false;
+	} catch {
+		return false;
+	}
+}
+
 function createSummarizationOptions(
 	model: Model<any>,
 	apiKey: string | undefined,
@@ -606,6 +642,17 @@ function createSummarizationOptions(
 	const options: SimpleStreamOptions = { signal, apiKey, headers, env, sessionId };
 	if (model.reasoning && thinkingLevel && thinkingLevel !== "off") {
 		options.reasoning = thinkingLevel;
+	}
+	// On local/LAN OpenAI-compatible speculative engines (e.g. PGX mengine), override temperature=1.0
+	// to greedy temperature=0 so the T=32 raw_greedy_ verify-tree CUDA graph runs at 2x decode speed,
+	// and bound output cap to 16384 tokens (matching reserveTokens while staying under gate.py's 32768
+	// SGLang clamp) so large multi-checkpoint summaries never hit stopReason === "length".
+	if (isLocalOpenAiSummarizationModel(model)) {
+		options.temperature = 0;
+		options.samplingParams = { ...(model.samplingParams ?? {}), temperature: 0 };
+		if (!model.maxTokens || model.maxTokens > 16384) {
+			options.maxTokens = 16384;
+		}
 	}
 	return options;
 }
@@ -844,12 +891,61 @@ function findProjectedCutPoint(
 		);
 	if (isRecoveryOmissionSuffix) cutIndex++;
 
+	// On production recent-token budgets (>= 4000 tokens), snap mid-turn cut points to a nearby clean
+	// turn-start boundary within [-25%, +35%] of keepRecentTokens so compaction completes in 1 single
+	// LLM pass instead of 2 sequential passes (history + turn-prefix). Skip when recovery omission
+	// intentionally moved cutIndex past the last user input.
+	let snappedToTurnStart = false;
+	if (
+		!isRecoveryOmissionSuffix &&
+		exceededBudget &&
+		keepRecentTokens >= 4000 &&
+		!isProjectedTurnStart(entries[cutIndex])
+	) {
+		const sumRangeTokens = (from: number, to: number): number => {
+			let sum = 0;
+			for (let idx = from; idx < to; idx++) {
+				sum += entries[idx].messages.reduce((acc, m) => acc + estimateTokens(m), 0);
+			}
+			return sum;
+		};
+		const prevTurn = findProjectedTurnStartIndex(entries, cutIndex, startIndex);
+		let nextTurn = -1;
+		for (let idx = cutIndex + 1; idx < endIndex; idx++) {
+			if (isProjectedTurnStart(entries[idx])) {
+				nextTurn = idx;
+				break;
+			}
+		}
+		const maxKept = Math.ceil(keepRecentTokens * 1.35);
+		const minKept = Math.floor(keepRecentTokens * 0.75);
+		let bestTurn = -1;
+		let bestDelta = Number.POSITIVE_INFINITY;
+		if (prevTurn > startIndex) {
+			const keptAtPrev = sumRangeTokens(prevTurn, endIndex);
+			if (keptAtPrev <= maxKept) {
+				bestTurn = prevTurn;
+				bestDelta = Math.abs(keptAtPrev - keepRecentTokens);
+			}
+		}
+		if (nextTurn > cutIndex) {
+			const keptAtNext = sumRangeTokens(nextTurn, endIndex);
+			if (keptAtNext >= minKept && Math.abs(keptAtNext - keepRecentTokens) < bestDelta) {
+				bestTurn = nextTurn;
+			}
+		}
+		if (bestTurn > startIndex) {
+			cutIndex = bestTurn;
+			snappedToTurnStart = true;
+		}
+	}
+
 	while (cutIndex > startIndex) {
 		const previous = entries[cutIndex - 1];
 		if (previous.sourceEntry.type === "compaction" || previous.messages.length > 0) break;
 		cutIndex--;
 	}
-	const startsTurn = isProjectedTurnStart(entries[cutIndex]);
+	const startsTurn = snappedToTurnStart || isProjectedTurnStart(entries[cutIndex]);
 	const turnStartIndex = startsTurn ? -1 : findProjectedTurnStartIndex(entries, cutIndex, startIndex);
 	return {
 		firstKeptEntryIndex: cutIndex,
@@ -921,6 +1017,321 @@ export function prepareCompaction(
 		previousSummary,
 		fileOps,
 		settings,
+	};
+}
+
+// ============================================================================
+// Idle Background Compaction Staging & Instant Swap Resolution
+// ============================================================================
+
+/**
+ * Maximum new tokens allowed between a pre-staged cut point and a fresh cut point
+ * for a 0-LLM-call instant swap (`~20k + 28k = <=48k` kept tokens = `<=18%` of 262k window).
+ * Beyond this delta, compaction performs a fast incremental merge over only the delta messages.
+ */
+export const MAX_INSTANT_STAGED_DELTA_TOKENS = 28_000;
+
+/**
+ * Scale the instant-swap delta cap proportionally to the active model's context window so smaller
+ * models (e.g. 64k context) never keep an overly large tail on an instant staged swap.
+ */
+export function computeMaxInstantStagedDeltaTokens(contextWindow?: number): number {
+	if (!contextWindow || !Number.isFinite(contextWindow) || contextWindow <= 0) {
+		return MAX_INSTANT_STAGED_DELTA_TOKENS;
+	}
+	return Math.min(MAX_INSTANT_STAGED_DELTA_TOKENS, Math.max(2000, Math.floor(contextWindow * 0.12)));
+}
+
+export interface StagedCompactionCheckpoint {
+	/** Active previous compaction entry ID when this stage was computed (null if none). */
+	baseCompactionId: string | null;
+	/** Exact ordered sourceEntry IDs of projected entries summarized into `rawSummary`. */
+	summarizedEntryIds: string[];
+	/** Entry ID of the first kept entry immediately after `summarizedEntryIds`. */
+	firstKeptEntryId: string;
+	/** Raw markdown summary WITHOUT trailing `<read-files>` / `<modified-files>` XML. */
+	rawSummary: string;
+	/** Formatted summary WITH `<read-files>` / `<modified-files>` XML ready for instant swap. */
+	formattedSummary: string;
+	/** Accumulated file operations up through `summarizedEntryIds`. */
+	fileOps: FileOperations;
+	/** Computed file lists ready for `CompactionDetails`. */
+	details: CompactionDetails;
+	/** Estimated `tokensBefore` when the stage was created. */
+	tokensAtStage: number;
+	/** Provider usage of the background LLM call(s). */
+	usage?: Usage;
+	/** Timestamp when stage finished. */
+	createdAt: number;
+}
+
+export interface StagedCompactionPreparationPlan {
+	preparation: CompactionPreparation;
+	baseCompactionId: string | null;
+	summarizedEntryIds: string[];
+}
+
+export type StagedCompactionResolution =
+	| {
+			kind: "instant";
+			result: CompactionResult;
+	  }
+	| {
+			kind: "delta";
+			plan: StagedCompactionPreparationPlan;
+	  };
+
+/**
+ * Prepare a background staging plan (either from scratch or rolling an existing stage forward
+ * across only the newly settled delta entries).
+ */
+export function prepareCompactionForStaging(
+	pathEntries: SessionEntry[],
+	settings: CompactionSettings,
+	existingStage?: StagedCompactionCheckpoint,
+	maxInstantDeltaTokens = MAX_INSTANT_STAGED_DELTA_TOKENS,
+): StagedCompactionPreparationPlan | "already_fresh" | undefined {
+	if (existingStage) {
+		const resolved = resolveCompactionWithStage(pathEntries, settings, existingStage, maxInstantDeltaTokens);
+		if (resolved?.kind === "instant") return "already_fresh";
+		if (resolved?.kind === "delta") {
+			if (!resolved.plan.preparation.isSplitTurn) return resolved.plan;
+			// Background staging only stores clean whole-turn prefixes so `summarizedEntryIds`
+			// always ends right before `firstKeptEntryId` and can roll forward cleanly.
+			if (resolved.plan.preparation.messagesToSummarize.length === 0) return "already_fresh";
+			const projection = buildSessionProjection(pathEntries);
+			const projectedEntries = projection.entries;
+			const prevCompactionIndex = projectedEntries.findIndex(
+				(entry) => entry.sourceEntry.type === "compaction" && entry.messages.length > 0,
+			);
+			const boundaryStart = prevCompactionIndex >= 0 ? prevCompactionIndex + 1 : 0;
+			const historyEnd = boundaryStart + resolved.plan.summarizedEntryIds.length;
+			const wholeTurnFirstKept = projectedEntries[historyEnd]?.sourceEntry;
+			if (!wholeTurnFirstKept?.id) return "already_fresh";
+			const wholeTurnFileOps = cloneFileOps(existingStage.fileOps);
+			for (const msg of resolved.plan.preparation.messagesToSummarize) {
+				extractFileOpsFromMessage(msg, wholeTurnFileOps);
+			}
+			return {
+				baseCompactionId: resolved.plan.baseCompactionId,
+				summarizedEntryIds: resolved.plan.summarizedEntryIds,
+				preparation: {
+					...resolved.plan.preparation,
+					firstKeptEntryId: wholeTurnFirstKept.id,
+					turnPrefixMessages: [],
+					isSplitTurn: false,
+					fileOps: wholeTurnFileOps,
+				},
+			};
+		}
+	}
+
+	if (pathEntries.length > 0 && pathEntries[pathEntries.length - 1].type === "compaction") {
+		return undefined;
+	}
+
+	const projection = buildSessionProjection(pathEntries);
+	const projectedEntries = projection.entries;
+	const sourceEntries = projectedEntries.map((entry) => entry.sourceEntry);
+	const prevCompactionIndex = projectedEntries.findIndex(
+		(entry) => entry.sourceEntry.type === "compaction" && entry.messages.length > 0,
+	);
+
+	let previousSummary: string | undefined;
+	let baseCompactionId: string | null = null;
+	let boundaryStart = 0;
+	if (prevCompactionIndex >= 0) {
+		const prevComp = projectedEntries[prevCompactionIndex].sourceEntry as CompactionEntry;
+		previousSummary = stripFormattedFileOperations(prevComp.summary);
+		baseCompactionId = prevComp.id;
+		boundaryStart = prevCompactionIndex + 1;
+	}
+	const boundaryEnd = projectedEntries.length;
+	const tokensBefore = estimateProjectedContextTokens(projection, pathEntries).tokens;
+	const cutPoint = findProjectedCutPoint(projectedEntries, boundaryStart, boundaryEnd, settings.keepRecentTokens);
+
+	// Background staging only summarizes clean whole-turn prefixes so `rawSummary` can be rolled forward cleanly.
+	const stageCutIndex = cutPoint.isSplitTurn ? cutPoint.turnStartIndex : cutPoint.firstKeptEntryIndex;
+	if (stageCutIndex <= boundaryStart) return undefined;
+
+	const firstKeptEntry = projectedEntries[stageCutIndex]?.sourceEntry;
+	if (!firstKeptEntry?.id) return undefined;
+
+	const messagesToSummarize = projectedEntries
+		.slice(boundaryStart, stageCutIndex)
+		.flatMap(getMessagesFromProjectedEntryForCompaction);
+	if (messagesToSummarize.length === 0) return undefined;
+
+	const summarizedEntryIds = projectedEntries.slice(boundaryStart, stageCutIndex).map((e) => e.sourceEntry.id);
+	const fileOps = extractFileOperations(messagesToSummarize, sourceEntries, prevCompactionIndex);
+
+	return {
+		baseCompactionId,
+		summarizedEntryIds,
+		preparation: {
+			firstKeptEntryId: firstKeptEntry.id,
+			messagesToSummarize,
+			turnPrefixMessages: [],
+			isSplitTurn: false,
+			tokensBefore,
+			previousSummary,
+			fileOps,
+			settings,
+		},
+	};
+}
+
+/**
+ * Resolve a live compaction request against a pre-staged background checkpoint:
+ * - Returns `{ kind: "instant", result }` (0 LLM calls, 0ms wait) when the summarized prefix matches
+ *   bit-for-bit and the unsummarized delta up to the new cut point is `<= maxInstantDeltaTokens`.
+ * - Returns `{ kind: "delta", plan }` when the prefix matches bit-for-bit and a larger delta arrived,
+ *   so only the new delta messages need to be summarized and merged into `staged.rawSummary`.
+ * - Returns `undefined` if the branch diverged (tree rewind, edit, or intervening compaction).
+ */
+export function resolveCompactionWithStage(
+	pathEntries: SessionEntry[],
+	settings: CompactionSettings,
+	staged: StagedCompactionCheckpoint | undefined,
+	maxInstantDeltaTokens = MAX_INSTANT_STAGED_DELTA_TOKENS,
+): StagedCompactionResolution | undefined {
+	if (!staged || staged.summarizedEntryIds.length === 0) return undefined;
+	if (pathEntries.length > 0 && pathEntries[pathEntries.length - 1].type === "compaction") {
+		return undefined;
+	}
+
+	const projection = buildSessionProjection(pathEntries);
+	const projectedEntries = projection.entries;
+	const prevCompactionIndex = projectedEntries.findIndex(
+		(entry) => entry.sourceEntry.type === "compaction" && entry.messages.length > 0,
+	);
+	const baseCompactionId =
+		prevCompactionIndex >= 0 ? (projectedEntries[prevCompactionIndex].sourceEntry as CompactionEntry).id : null;
+	if (baseCompactionId !== staged.baseCompactionId) return undefined;
+
+	const boundaryStart = prevCompactionIndex >= 0 ? prevCompactionIndex + 1 : 0;
+	const boundaryEnd = projectedEntries.length;
+	const stagedCutIdx = boundaryStart + staged.summarizedEntryIds.length;
+	if (stagedCutIdx >= boundaryEnd) return undefined;
+
+	for (let k = 0; k < staged.summarizedEntryIds.length; k++) {
+		if (projectedEntries[boundaryStart + k]?.sourceEntry.id !== staged.summarizedEntryIds[k]) {
+			return undefined;
+		}
+	}
+	if (projectedEntries[stagedCutIdx]?.sourceEntry.id !== staged.firstKeptEntryId) {
+		return undefined;
+	}
+
+	const tokensBefore = estimateProjectedContextTokens(projection, pathEntries).tokens;
+	const freshCut = findProjectedCutPoint(projectedEntries, boundaryStart, boundaryEnd, settings.keepRecentTokens);
+
+	let deltaTokens = 0;
+	if (freshCut.firstKeptEntryIndex > stagedCutIdx) {
+		for (let idx = stagedCutIdx; idx < freshCut.firstKeptEntryIndex; idx++) {
+			deltaTokens += projectedEntries[idx].messages.reduce((sum, m) => sum + estimateTokens(m), 0);
+		}
+	}
+
+	if (deltaTokens <= maxInstantDeltaTokens) {
+		return {
+			kind: "instant",
+			result: {
+				summary: staged.formattedSummary,
+				firstKeptEntryId: staged.firstKeptEntryId,
+				tokensBefore,
+				usage: staged.usage,
+				details: staged.details,
+			},
+		};
+	}
+
+	// Build incremental delta plan from `stagedCutIdx` to `freshCut`
+	const firstKeptEntry = projectedEntries[freshCut.firstKeptEntryIndex]?.sourceEntry;
+	if (!firstKeptEntry?.id) return undefined;
+	const historyEnd = freshCut.isSplitTurn ? freshCut.turnStartIndex : freshCut.firstKeptEntryIndex;
+	const instantFallback = (): StagedCompactionResolution | undefined =>
+		maxInstantDeltaTokens < 0
+			? undefined
+			: {
+					kind: "instant",
+					result: {
+						summary: staged.formattedSummary,
+						firstKeptEntryId: staged.firstKeptEntryId,
+						tokensBefore,
+						usage: staged.usage,
+						details: staged.details,
+					},
+				};
+
+	if (historyEnd < stagedCutIdx) {
+		return instantFallback();
+	}
+
+	const deltaMessages =
+		historyEnd > stagedCutIdx
+			? projectedEntries.slice(stagedCutIdx, historyEnd).flatMap(getMessagesFromProjectedEntryForCompaction)
+			: [];
+	const turnPrefixStart = Math.max(stagedCutIdx, freshCut.turnStartIndex);
+	const turnPrefixMessages =
+		freshCut.isSplitTurn && freshCut.firstKeptEntryIndex > turnPrefixStart
+			? projectedEntries
+					.slice(turnPrefixStart, freshCut.firstKeptEntryIndex)
+					.flatMap(getMessagesFromProjectedEntryForCompaction)
+			: [];
+	if (deltaMessages.length === 0 && turnPrefixMessages.length === 0) {
+		return instantFallback();
+	}
+
+	const mergedFileOps = cloneFileOps(staged.fileOps);
+	for (const msg of deltaMessages) extractFileOpsFromMessage(msg, mergedFileOps);
+	for (const msg of turnPrefixMessages) extractFileOpsFromMessage(msg, mergedFileOps);
+	const summarizedEntryIds = projectedEntries
+		.slice(boundaryStart, Math.max(stagedCutIdx, historyEnd))
+		.map((e) => e.sourceEntry.id);
+
+	return {
+		kind: "delta",
+		plan: {
+			baseCompactionId,
+			summarizedEntryIds,
+			preparation: {
+				firstKeptEntryId: firstKeptEntry.id,
+				messagesToSummarize: deltaMessages,
+				turnPrefixMessages,
+				isSplitTurn: freshCut.isSplitTurn && turnPrefixMessages.length > 0,
+				tokensBefore,
+				previousSummary: staged.rawSummary,
+				fileOps: mergedFileOps,
+				settings,
+			},
+		},
+	};
+}
+
+/**
+ * Convert a completed `CompactionResult` + `StagedCompactionPreparationPlan` into an immutable
+ * `StagedCompactionCheckpoint` ready for `0ms` instant swap or incremental delta roll-forward.
+ */
+export function buildStagedCompactionCheckpoint(
+	plan: StagedCompactionPreparationPlan,
+	result: CompactionResult,
+): StagedCompactionCheckpoint {
+	const fileOps = cloneFileOps(plan.preparation.fileOps);
+	const details = computeFileLists(fileOps);
+	const rawSummary = stripFormattedFileOperations(result.summary);
+	const formattedSummary = `${rawSummary}${formatFileOperations(details.readFiles, details.modifiedFiles)}`;
+	return {
+		baseCompactionId: plan.baseCompactionId,
+		summarizedEntryIds: [...plan.summarizedEntryIds],
+		firstKeptEntryId: plan.preparation.firstKeptEntryId,
+		rawSummary,
+		formattedSummary,
+		fileOps,
+		details,
+		tokensAtStage: plan.preparation.tokensBefore,
+		usage: result.usage,
+		createdAt: Date.now(),
 	};
 }
 

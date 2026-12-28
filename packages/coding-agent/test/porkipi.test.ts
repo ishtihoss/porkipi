@@ -11,6 +11,7 @@ import {
 	applySystemPromptOverride,
 	buildExplainTabContent,
 	buildLearningMicroInsight,
+	computeBackgroundStagePercent,
 	computeBpeStats,
 	computeCompactionProgress,
 	computeKvMemoryStats,
@@ -33,13 +34,17 @@ import {
 	PORKIPI_VERSION,
 	parseProviderTimings,
 	parsePsDescendants,
+	parseSystemPromptFile,
 	parseThinkingPrefix,
 	renderContextBar,
 	renderPulseBar,
 	resolveExplainTabId,
 	resolveModelArchSpec,
+	SYSTEM_PROMPT_APPEND_FILE_HEADER,
 	SYSTEM_PROMPT_APPEND_HEADER,
+	serializeSystemPromptFile,
 	shouldTriggerAutoCompact,
+	shouldTriggerBackgroundStage,
 	shouldTrimTool,
 	solveSpeculativeAlpha,
 	stripAnsiSequences,
@@ -236,7 +241,7 @@ describe("PorkiPi PGX / Muse extension helpers", () => {
 
 		expect(DEFAULT_PORKIPI_CONFIG.ticker).toBe(false);
 		expect(DEFAULT_PORKIPI_CONFIG.learn).toBe(true);
-		expect(DEFAULT_PORKIPI_CONFIG.autoCompactPercent).toBe(50);
+		expect(DEFAULT_PORKIPI_CONFIG.autoCompactPercent).toBe(70);
 		expect(normalizePorkiPiConfig(null)).toEqual(DEFAULT_PORKIPI_CONFIG);
 		expect(
 			normalizePorkiPiConfig({
@@ -255,8 +260,8 @@ describe("PorkiPi PGX / Muse extension helpers", () => {
 			autoCompactPercent: 65,
 		});
 		expect(normalizePorkiPiConfig({ autoCompactPercent: 0 }).autoCompactPercent).toBe(0);
-		expect(normalizePorkiPiConfig({ autoCompactPercent: 5 }).autoCompactPercent).toBe(50);
-		expect(normalizePorkiPiConfig({ autoCompactPercent: 120 }).autoCompactPercent).toBe(50);
+		expect(normalizePorkiPiConfig({ autoCompactPercent: 5 }).autoCompactPercent).toBe(70);
+		expect(normalizePorkiPiConfig({ autoCompactPercent: 120 }).autoCompactPercent).toBe(70);
 	});
 
 	it("parses mengine/llama timings and generates live educational insights and X-Ray tabs", () => {
@@ -862,5 +867,65 @@ describe("PorkiPi PGX / Muse extension helpers", () => {
 			mode: "replace",
 			text: "hello\nworld",
 		});
+		// Human-editable plain Markdown serialization & parsing for ~/.pi/agent/porkipi-system-prompt.md
+		const serializedReplace = serializeSystemPromptFile({ mode: "replace", text: "Line 1\nLine 2" });
+		expect(serializedReplace).toBe("Line 1\nLine 2\n");
+		expect(parseSystemPromptFile(serializedReplace)).toEqual({ mode: "replace", text: "Line 1\nLine 2" });
+		const serializedAppend = serializeSystemPromptFile({ mode: "append", text: "Always be concise.\nUse diffs." });
+		expect(serializedAppend.startsWith(`${SYSTEM_PROMPT_APPEND_FILE_HEADER}\n\n`)).toBe(true);
+		expect(parseSystemPromptFile(serializedAppend)).toEqual({
+			mode: "append",
+			text: "Always be concise.\nUse diffs.",
+		});
+		expect(parseSystemPromptFile("   \n  ")).toBeUndefined();
+		expect(parseSystemPromptFile(`\uFEFF${SYSTEM_PROMPT_APPEND_FILE_HEADER}\n\nRule 1\n`)).toEqual({
+			mode: "append",
+			text: "Rule 1",
+		});
+		// Configurable /system editor keybindings
+		expect(KEYBINDINGS["app.system.save"].defaultKeys).toBe("ctrl+s");
+		expect(KEYBINDINGS["app.system.applySession"].defaultKeys).toEqual(["ctrl+enter", "alt+enter"]);
+		expect(KEYBINDINGS["app.system.reset"].defaultKeys).toBe("ctrl+r");
+
+		// 55% idle background compaction staging threshold for 70% auto-compaction
+		expect(computeBackgroundStagePercent(70)).toBe(55);
+		expect(computeBackgroundStagePercent(0)).toBe(0);
+		expect(computeBackgroundStagePercent(25)).toBe(15);
+		expect(
+			shouldTriggerBackgroundStage({
+				autoCompactPercent: 70,
+				contextPercent: 54.8,
+				contextTokens: 143_600,
+				contextWindow: 262_144,
+				sawCompletedAssistantTurn: true,
+				isIdle: true,
+				hasPendingMessages: false,
+				inFlight: false,
+			}),
+		).toBe(false);
+		expect(
+			shouldTriggerBackgroundStage({
+				autoCompactPercent: 70,
+				contextPercent: 56.2,
+				contextTokens: 147_300,
+				contextWindow: 262_144,
+				sawCompletedAssistantTurn: true,
+				isIdle: true,
+				hasPendingMessages: false,
+				inFlight: false,
+			}),
+		).toBe(true);
+		expect(
+			shouldTriggerBackgroundStage({
+				autoCompactPercent: 70,
+				contextPercent: 71.0,
+				contextTokens: 186_122,
+				contextWindow: 262_144,
+				sawCompletedAssistantTurn: true,
+				isIdle: true,
+				hasPendingMessages: false,
+				inFlight: false,
+			}),
+		).toBe(false); // >= 70% belongs to foreground auto-compact swap, not background stage
 	});
 });

@@ -255,6 +255,10 @@
       "$ref": "#/$defs/KeybindingValue",
       "description": "Queue follow-up message"
     },
+    "app.message.forcePush": {
+      "$ref": "#/$defs/KeybindingValue",
+      "description": "Abort current turn and force-push queued/draft message now"
+    },
     "app.message.dequeue": {
       "$ref": "#/$defs/KeybindingValue",
       "description": "Restore queued messages"
@@ -318,6 +322,18 @@
     "app.models.save": {
       "$ref": "#/$defs/KeybindingValue",
       "description": "Save model selection"
+    },
+    "app.system.save": {
+      "$ref": "#/$defs/KeybindingValue",
+      "description": "Save and apply system prompt as default"
+    },
+    "app.system.applySession": {
+      "$ref": "#/$defs/KeybindingValue",
+      "description": "Apply system prompt for this session only"
+    },
+    "app.system.reset": {
+      "$ref": "#/$defs/KeybindingValue",
+      "description": "Load built-in default system prompt into editor"
     },
     "app.models.enableAll": {
       "$ref": "#/$defs/KeybindingValue",

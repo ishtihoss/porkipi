@@ -4880,5 +4880,28 @@ describe("Editor component", () => {
 			// At width 9 line 0 wraps to four rows; Up from col 4 of line 1 lands on col 4 of the last one, "dddd eeee".
 			assert.deepStrictEqual(editor.getCursor(), { line: 0, col: 19 });
 		});
+
+		it("supports enterInsertsNewline and custom maxVisibleLines for multi-line document editors", () => {
+			let submitted = false;
+			const editor = new Editor(createTestTUI(), defaultEditorTheme, {
+				enterInsertsNewline: true,
+				maxVisibleLines: 14,
+			});
+			editor.onSubmit = () => {
+				submitted = true;
+			};
+			editor.setText("first");
+			editor.handleInput("\r");
+			editor.handleInput("s");
+			editor.handleInput("e");
+			editor.handleInput("c");
+			assert.strictEqual(submitted, false);
+			assert.strictEqual(editor.getText(), "first\nsec");
+
+			// With 20 logical lines and maxVisibleLines=14, rendered content rows equal 14 (+ 2 border rows = 16).
+			editor.setText(Array.from({ length: 20 }, (_, i) => `line ${i}`).join("\n"));
+			const rendered = editor.render(40);
+			assert.strictEqual(rendered.length, 16);
+		});
 	});
 });

@@ -49,7 +49,7 @@ export const DEFAULT_PORKIPI_CONFIG: PorkiPiConfig = {
 	learn: true,
 	watchdog: "warn",
 	trimChars: 16_000,
-	autoCompactPercent: 50,
+	autoCompactPercent: 70,
 };
 
 export function normalizePorkiPiConfig(raw: unknown): PorkiPiConfig {
@@ -119,6 +119,51 @@ export function shouldTriggerAutoCompact(input: AutoCompactCheckInput): boolean 
 			? Math.max(input.autoCompactPercent, input.lastPostCompactPercent + 5)
 			: input.autoCompactPercent;
 	return pct >= effectiveThreshold;
+}
+
+/**
+ * Compute the idle background pre-staging percentage for a given `autoCompactPercent`.
+ * At the default 70% auto-compaction threshold, staging begins silently at 55% while idle.
+ */
+export function computeBackgroundStagePercent(autoCompactPercent: number): number {
+	if (!Number.isFinite(autoCompactPercent) || autoCompactPercent <= 0) return 0;
+	return Math.max(15, Math.round(autoCompactPercent) - 15);
+}
+
+export interface BackgroundStageCheckInput extends AutoCompactCheckInput {
+	stageInFlight?: boolean;
+}
+
+/**
+ * Decide whether PorkiPi should silently pre-summarize older settled turns in the background
+ * (e.g., between 55% and 70% context while the user reads or types) so the 70% auto-compaction
+ * swaps in nearly instantly (`0-4s`).
+ */
+export function shouldTriggerBackgroundStage(input: BackgroundStageCheckInput): boolean {
+	if (input.autoCompactPercent <= 0 || input.stageInFlight) return false;
+	if (!input.sawCompletedAssistantTurn || !input.isIdle || input.hasPendingMessages || input.inFlight) {
+		return false;
+	}
+	if (input.contextWindow == null || !Number.isFinite(input.contextWindow) || input.contextWindow <= 0) {
+		return false;
+	}
+	const pct =
+		input.contextPercent != null && Number.isFinite(input.contextPercent)
+			? input.contextPercent
+			: input.contextTokens != null && Number.isFinite(input.contextTokens)
+				? (input.contextTokens / input.contextWindow) * 100
+				: null;
+	if (pct === null) return false;
+	const autoThreshold =
+		input.lastPostCompactPercent !== undefined && Number.isFinite(input.lastPostCompactPercent)
+			? Math.max(input.autoCompactPercent, input.lastPostCompactPercent + 5)
+			: input.autoCompactPercent;
+	const baseStage = computeBackgroundStagePercent(input.autoCompactPercent);
+	const stageThreshold =
+		input.lastPostCompactPercent !== undefined && Number.isFinite(input.lastPostCompactPercent)
+			? Math.max(baseStage, input.lastPostCompactPercent + 3)
+			: baseStage;
+	return pct >= stageThreshold && pct < autoThreshold;
 }
 
 export type CompactionLivePhase = "preparing" | "prefill" | "thinking" | "writing" | "saving";
@@ -976,6 +1021,7 @@ export interface SystemPromptOverride {
 }
 
 export const SYSTEM_PROMPT_APPEND_HEADER = "## Custom Instructions (PorkiPi /system)";
+export const SYSTEM_PROMPT_APPEND_FILE_HEADER = "<!-- porkipi-mode: append -->";
 
 export function normalizeSystemPromptOverride(raw: unknown): SystemPromptOverride | undefined {
 	if (!raw || typeof raw !== "object") return undefined;
@@ -984,6 +1030,39 @@ export function normalizeSystemPromptOverride(raw: unknown): SystemPromptOverrid
 	const text = typeof obj.text === "string" ? obj.text.replace(/\r\n?/g, "\n") : undefined;
 	if (!mode || text === undefined || text.trim().length === 0) return undefined;
 	return { mode, text };
+}
+
+/**
+ * Serialize a `/system` override as a human-editable plain UTF-8 Markdown file.
+ * Replace mode stores raw text directly; append mode prefixes a single HTML comment marker.
+ */
+export function serializeSystemPromptFile(override: SystemPromptOverride): string {
+	const normalizedText = override.text.replace(/\r\n?/g, "\n").replace(/\n+$/, "");
+	if (override.mode === "append") {
+		return `${SYSTEM_PROMPT_APPEND_FILE_HEADER}\n\n${normalizedText}\n`;
+	}
+	return `${normalizedText}\n`;
+}
+
+/**
+ * Parse a human-editable `~/.pi/agent/porkipi-system-prompt.md` file into a normalized override.
+ */
+export function parseSystemPromptFile(raw: string): SystemPromptOverride | undefined {
+	const cleaned = raw.replace(/^\uFEFF/, "").replace(/\r\n?/g, "\n");
+	if (cleaned.trim().length === 0) return undefined;
+	const firstNewline = cleaned.indexOf("\n");
+	const firstLine = (firstNewline === -1 ? cleaned : cleaned.slice(0, firstNewline)).trim();
+	if (firstLine === SYSTEM_PROMPT_APPEND_FILE_HEADER) {
+		const body =
+			firstNewline === -1
+				? ""
+				: cleaned
+						.slice(firstNewline + 1)
+						.replace(/^\n+/, "")
+						.replace(/\n$/, "");
+		return normalizeSystemPromptOverride({ mode: "append", text: body });
+	}
+	return normalizeSystemPromptOverride({ mode: "replace", text: cleaned.replace(/\n$/, "") });
 }
 
 /** Remove any previously appended PorkiPi `/system` custom-instructions block so re-applying is idempotent. */
@@ -1549,7 +1628,7 @@ export const EXPLAIN_TABS: ReadonlyArray<ExplainTabMeta> = [
 		id: "compact",
 		key: "8",
 		label: "Compact",
-		shortDesc: "Exactly what /compact & 50% auto-compact do under the hood",
+		shortDesc: "Exactly what /compact & 70% auto-compact do under the hood",
 	},
 	{ id: "math", key: "9", label: "Math", shortDesc: "Roofline GB/s, KV bytes, DFlash α, BPE chars/tok & Entropy H" },
 ];
@@ -1956,7 +2035,7 @@ export function buildExplainTabContent(
 				`Auto-compact: ON at ${autoPct}% HUD${targetTok ? ` (~${formatCompactCount(targetTok)}/${formatCompactCount(ctxWin!)} tok)` : ""}`,
 			);
 		} else {
-			statusParts.push("Auto-compact: OFF (run /porkipi compact 50 to enable)");
+			statusParts.push("Auto-compact: OFF (run /porkipi compact 70 to enable)");
 		}
 		if (ctxTok !== undefined && curPct !== undefined) {
 			statusParts.push(
@@ -1989,7 +2068,7 @@ export function buildExplainTabContent(
 			"     Your very next turn re-prefills that smaller prefix (~1.6k t/s), then KV hits snap back",
 			"     to 95-100% with much smaller KV memory and sharper focus.",
 			"",
-			"Controls: /compact [focus instructions] · /porkipi compact 50|off · Esc cancels mid-run · /prune rewinds.",
+			"Controls: /compact [focus instructions] · /porkipi compact 70|off · Esc cancels mid-run · /prune rewinds.",
 		);
 		return {
 			title: "COMPACTION (/compact & AUTO-COMPACT) — UNDER THE HOOD",
@@ -2016,7 +2095,7 @@ export function buildExplainTabContent(
 			"  - Giant unfiltered bash logs (50k chars) inflate memory and distract reasoning.",
 			"  - PorkiPi automatically strips ANSI noise and trims huge tool outputs >16k chars",
 			"    (spilling the full raw output to /tmp/porkipi-spill so the model can still read it).",
-			"  - Run /prune to rewind heavy turns, or see tab 8 (Compact) for /compact & 50% auto-compact.",
+			"  - Run /prune to rewind heavy turns, or see tab 8 (Compact) for /compact & 70% auto-compact.",
 		],
 	};
 }

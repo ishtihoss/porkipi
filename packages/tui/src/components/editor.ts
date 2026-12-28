@@ -265,6 +265,10 @@ export interface EditorTheme {
 export interface EditorOptions {
 	paddingX?: number;
 	autocompleteMaxVisible?: number;
+	/** Optional visible row cap (or function of terminal rows). Defaults to 30% of terminal height (min 5). */
+	maxVisibleLines?: number | ((terminalRows: number) => number);
+	/** When true, pressing Enter inserts a newline instead of submitting (for multi-line document editors). */
+	enterInsertsNewline?: boolean;
 }
 
 const SLASH_COMMAND_SELECT_LIST_LAYOUT: SelectListLayoutOptions = {
@@ -350,6 +354,7 @@ export class Editor implements Component, Focusable {
 	protected tui: TUI;
 	private theme: EditorTheme;
 	private paddingX: number = 0;
+	private maxVisibleLinesOption?: number | ((terminalRows: number) => number);
 
 	// Store last render geometry for cursor navigation and mouse hit-testing.
 	private lastWidth: number = 80;
@@ -421,6 +426,7 @@ export class Editor implements Component, Focusable {
 	public onSubmit?: (text: string) => void;
 	public onChange?: (text: string) => void;
 	public disableSubmit: boolean = false;
+	public enterInsertsNewline: boolean = false;
 
 	constructor(tui: TUI, theme: EditorTheme, options: EditorOptions = {}) {
 		this.tui = tui;
@@ -430,6 +436,8 @@ export class Editor implements Component, Focusable {
 		this.paddingX = Number.isFinite(paddingX) ? Math.max(0, Math.floor(paddingX)) : 0;
 		const maxVisible = options.autocompleteMaxVisible ?? 5;
 		this.autocompleteMaxVisible = Number.isFinite(maxVisible) ? Math.max(3, Math.min(20, Math.floor(maxVisible))) : 5;
+		this.maxVisibleLinesOption = options.maxVisibleLines;
+		this.enterInsertsNewline = options.enterInsertsNewline === true;
 	}
 
 	/** Set of currently valid paste IDs, for marker-aware segmentation. */
@@ -586,9 +594,16 @@ export class Editor implements Component, Focusable {
 		const layout = this.getVisualLayout(layoutWidth);
 		const rowCount = layout.rows.length;
 
-		// Calculate max visible lines: 30% of terminal height, minimum 5 lines
+		// Calculate max visible lines: caller override, or 30% of terminal height (minimum 5 lines)
 		const terminalRows = this.tui.terminal.rows;
-		const maxVisibleLines = Math.max(5, Math.floor(terminalRows * 0.3));
+		const configuredMax =
+			typeof this.maxVisibleLinesOption === "function"
+				? this.maxVisibleLinesOption(terminalRows)
+				: this.maxVisibleLinesOption;
+		const maxVisibleLines =
+			configuredMax !== undefined && Number.isFinite(configuredMax)
+				? Math.max(3, Math.floor(configuredMax))
+				: Math.max(5, Math.floor(terminalRows * 0.3));
 
 		const cursorLineIndex = this.findCurrentVisualLine(layout);
 
@@ -921,7 +936,7 @@ export class Editor implements Component, Focusable {
 			(data.length > 1 && data.includes("\x1b") && data.includes("\r")) ||
 			(data === "\n" && data.length === 1)
 		) {
-			if (this.shouldSubmitOnBackslashEnter(data, kb)) {
+			if (!this.enterInsertsNewline && this.shouldSubmitOnBackslashEnter(data, kb)) {
 				this.handleBackspace();
 				this.submitValue();
 				return;
@@ -932,6 +947,10 @@ export class Editor implements Component, Focusable {
 
 		// Submit (Enter)
 		if (kb.matches(data, "tui.input.submit")) {
+			if (this.enterInsertsNewline) {
+				this.addNewLine();
+				return;
+			}
 			if (this.disableSubmit) return;
 
 			// Workaround for terminals without Shift+Enter support:

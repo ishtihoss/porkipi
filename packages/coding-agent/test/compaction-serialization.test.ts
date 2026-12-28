@@ -1,6 +1,26 @@
-import type { Message } from "@earendil-works/pi-ai";
+import { mkdirSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { Agent } from "@earendil-works/pi-agent-core";
+import type { AssistantMessage, Message, Model } from "@earendil-works/pi-ai";
+import { createAssistantMessageEventStream } from "@earendil-works/pi-ai";
 import { describe, expect, it } from "vitest";
-import { serializeConversation } from "../src/core/compaction/utils.ts";
+import { AgentSession } from "../src/core/agent-session.ts";
+import { AuthStorage } from "../src/core/auth-storage.ts";
+import {
+	buildStagedCompactionCheckpoint,
+	computeMaxInstantStagedDeltaTokens,
+	DEFAULT_COMPACTION_SETTINGS,
+	isLocalOpenAiSummarizationModel,
+	prepareCompaction,
+	prepareCompactionForStaging,
+	resolveCompactionWithStage,
+} from "../src/core/compaction/compaction.ts";
+import { serializeConversation, stripFormattedFileOperations } from "../src/core/compaction/utils.ts";
+import { SessionManager } from "../src/core/session-manager.ts";
+import { SettingsManager } from "../src/core/settings-manager.ts";
+import { createModelRegistry, getModelRuntime } from "./model-runtime-test-utils.ts";
+import { createTestResourceLoader } from "./utilities.ts";
 
 describe("serializeConversation", () => {
 	it("should truncate long tool results", () => {
@@ -105,5 +125,585 @@ describe("serializeConversation", () => {
 		const result = serializeConversation(messages);
 
 		expect(result).toBe('[Assistant]: visible reply\n\n[Assistant tool calls]: read(path="a.ts")');
+	});
+
+	it("should truncate huge write/edit tool call arguments while keeping short args intact", () => {
+		const bigBody = "z".repeat(4000);
+		const messages: Message[] = [
+			{
+				role: "assistant",
+				content: [
+					{
+						type: "toolCall",
+						id: "tc2",
+						name: "write",
+						arguments: { path: "src/big.ts", content: bigBody },
+					},
+				],
+				api: "openai-completions",
+				provider: "pgx",
+				model: "muse-glimmer-1.5-30b-unbound-fp8",
+				usage: {
+					input: 0,
+					output: 0,
+					cacheRead: 0,
+					cacheWrite: 0,
+					totalTokens: 0,
+					cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
+				},
+				stopReason: "toolUse",
+				timestamp: Date.now(),
+			},
+		];
+
+		const result = serializeConversation(messages);
+		expect(result).toContain('path="src/big.ts"');
+		expect(result).toContain("3400 more characters truncated");
+		expect(result).not.toContain("z".repeat(1000));
+	});
+
+	it("prunes superseded duplicate or pre-edit full file reads while keeping distinct slices and latest reads", () => {
+		const zeroUsage = {
+			input: 0,
+			output: 0,
+			cacheRead: 0,
+			cacheWrite: 0,
+			totalTokens: 0,
+			cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
+		};
+		const staleBody = "STALE_CONTENT_".repeat(100);
+		const sliceABody = "SLICE_A_".repeat(60);
+		const sliceBBody = "SLICE_B_".repeat(60);
+		const freshBody = "FRESH_CONTENT_".repeat(100);
+
+		const messages: Message[] = [
+			{
+				role: "assistant",
+				content: [
+					{ type: "toolCall", id: "r1", name: "read", arguments: { path: "src/app.ts" } },
+					{ type: "toolCall", id: "s1", name: "read", arguments: { path: "src/big.ts", offset: 1, limit: 50 } },
+				],
+				api: "openai-completions",
+				provider: "pgx",
+				model: "test",
+				usage: zeroUsage,
+				stopReason: "toolUse",
+				timestamp: 1,
+			},
+			{
+				role: "toolResult",
+				toolCallId: "r1",
+				toolName: "read",
+				content: [{ type: "text", text: staleBody }],
+				isError: false,
+				timestamp: 2,
+			},
+			{
+				role: "toolResult",
+				toolCallId: "s1",
+				toolName: "read",
+				content: [{ type: "text", text: sliceABody }],
+				isError: false,
+				timestamp: 3,
+			},
+			{
+				role: "assistant",
+				content: [
+					{
+						type: "toolCall",
+						id: "e1",
+						name: "edit",
+						arguments: { path: "src/app.ts", oldText: "a", newText: "b" },
+					},
+					{ type: "toolCall", id: "s2", name: "read", arguments: { path: "src/big.ts", offset: 51, limit: 50 } },
+					{ type: "toolCall", id: "r2", name: "read", arguments: { path: "src/app.ts" } },
+				],
+				api: "openai-completions",
+				provider: "pgx",
+				model: "test",
+				usage: zeroUsage,
+				stopReason: "toolUse",
+				timestamp: 4,
+			},
+			{
+				role: "toolResult",
+				toolCallId: "s2",
+				toolName: "read",
+				content: [{ type: "text", text: sliceBBody }],
+				isError: false,
+				timestamp: 5,
+			},
+			{
+				role: "toolResult",
+				toolCallId: "r2",
+				toolName: "read",
+				content: [{ type: "text", text: freshBody }],
+				isError: false,
+				timestamp: 6,
+			},
+		];
+
+		const serialized = serializeConversation(messages);
+		expect(serialized).toContain("stale read of src/app.ts");
+		expect(serialized).not.toContain("STALE_CONTENT_");
+		expect(serialized).toContain(sliceABody);
+		expect(serialized).toContain(sliceBBody);
+		expect(serialized).toContain(freshBody);
+	});
+
+	it("prunes older non-error tool dumps (>8 back) to 320 chars while keeping errors and recent results at 2000 chars", () => {
+		const messages: Message[] = [];
+		// Old error result (should keep 2000 chars even when >8 back)
+		messages.push({
+			role: "toolResult",
+			toolCallId: "err-old",
+			toolName: "bash",
+			content: [{ type: "text", text: "E".repeat(1800) }],
+			isError: true,
+			timestamp: 1,
+		});
+		// Old non-error result (should prune to 320 chars)
+		messages.push({
+			role: "toolResult",
+			toolCallId: "ok-old",
+			toolName: "bash",
+			content: [{ type: "text", text: "O".repeat(1800) }],
+			isError: false,
+			timestamp: 2,
+		});
+		// 8 recent results (should keep 1500 chars verbatim)
+		for (let i = 0; i < 8; i++) {
+			messages.push({
+				role: "toolResult",
+				toolCallId: `recent-${i}`,
+				toolName: "bash",
+				content: [{ type: "text", text: "R".repeat(1500) }],
+				isError: false,
+				timestamp: 10 + i,
+			});
+		}
+
+		const serialized = serializeConversation(messages);
+		expect(serialized).toContain("E".repeat(1800));
+		expect(serialized).toContain("O".repeat(320));
+		expect(serialized).not.toContain("O".repeat(350));
+		expect(serialized).toContain("R".repeat(1500));
+	});
+
+	it("does not prune an earlier valid read when a later edit or re-read failed with isError=true", () => {
+		const zeroUsage = {
+			input: 0,
+			output: 0,
+			cacheRead: 0,
+			cacheWrite: 0,
+			totalTokens: 0,
+			cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
+		};
+		const validBody = "VALID_ORIGINAL_CONTENT_".repeat(20);
+		const messages: Message[] = [
+			{
+				role: "assistant",
+				content: [{ type: "toolCall", id: "r1", name: "read", arguments: { path: "src/keep.ts" } }],
+				api: "openai-completions",
+				provider: "pgx",
+				model: "test",
+				usage: zeroUsage,
+				stopReason: "toolUse",
+				timestamp: 1,
+			},
+			{
+				role: "toolResult",
+				toolCallId: "r1",
+				toolName: "read",
+				content: [{ type: "text", text: validBody }],
+				isError: false,
+				timestamp: 2,
+			},
+			{
+				role: "assistant",
+				content: [
+					{
+						type: "toolCall",
+						id: "e-fail",
+						name: "edit",
+						arguments: { path: "src/keep.ts", oldText: "x", newText: "y" },
+					},
+					{ type: "toolCall", id: "r-fail", name: "read", arguments: { path: "src/keep.ts" } },
+				],
+				api: "openai-completions",
+				provider: "pgx",
+				model: "test",
+				usage: zeroUsage,
+				stopReason: "toolUse",
+				timestamp: 3,
+			},
+			{
+				role: "toolResult",
+				toolCallId: "e-fail",
+				toolName: "edit",
+				content: [{ type: "text", text: "oldText not found" }],
+				isError: true,
+				timestamp: 4,
+			},
+			{
+				role: "toolResult",
+				toolCallId: "r-fail",
+				toolName: "read",
+				content: [{ type: "text", text: "EACCES" }],
+				isError: true,
+				timestamp: 5,
+			},
+		];
+
+		const serialized = serializeConversation(messages);
+		expect(serialized).toContain(validBody);
+		expect(serialized).not.toContain("stale read of src/keep.ts");
+	});
+
+	it("stripFormattedFileOperations removes only trailing XML file-operation blocks", () => {
+		const input =
+			"## Notes\nDiscussed `<read-files>\nexample\n</read-files>` format in prose.\n\n<read-files>\nsrc/a.ts\n</read-files>\n\n<modified-files>\nsrc/b.ts\n</modified-files>\n";
+		expect(stripFormattedFileOperations(input)).toBe(
+			"## Notes\nDiscussed `<read-files>\nexample\n</read-files>` format in prose.",
+		);
+	});
+});
+
+describe("Idle background compaction staging & instant swap", () => {
+	const zeroUsage = {
+		input: 100,
+		output: 50,
+		cacheRead: 0,
+		cacheWrite: 0,
+		totalTokens: 150,
+		cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
+	};
+
+	const pgxModel: Model<"openai-completions"> = {
+		id: "muse-glimmer-1.5-30b-unbound-fp8",
+		name: "Muse Glimmer 1.5 30B Unbound-FP8 (PGX)",
+		api: "openai-completions",
+		provider: "pgx",
+		baseUrl: "http://127.0.0.1:8432/v1",
+		reasoning: true,
+		input: ["text"],
+		cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+		contextWindow: 262144,
+		maxTokens: 49152,
+		thinkingLevelMap: {
+			off: "none",
+			low: "low",
+			medium: "medium",
+			high: "high",
+			xhigh: "xhigh",
+		},
+	};
+
+	function populateSession(sm: SessionManager, turns: number, charsPerMsg = 6000): void {
+		for (let i = 0; i < turns; i++) {
+			sm.appendMessage({
+				role: "user",
+				content: [{ type: "text", text: `Turn ${i} user request ${"u".repeat(charsPerMsg)}` }],
+				timestamp: 1000 + i * 2,
+			});
+			sm.appendMessage({
+				role: "assistant",
+				content: [
+					{ type: "text", text: `Turn ${i} assistant reply ${"a".repeat(charsPerMsg)}` },
+					{ type: "toolCall", id: `tc-${i}`, name: "read", arguments: { path: `src/file_${i}.ts` } },
+				],
+				api: "openai-completions",
+				provider: "pgx",
+				model: pgxModel.id,
+				usage: zeroUsage,
+				stopReason: "stop",
+				timestamp: 1001 + i * 2,
+			});
+		}
+	}
+
+	it("stages older turns, resolves instant 0-call swap for <=28k delta, and delta-merges for >28k delta", () => {
+		const sm = SessionManager.inMemory();
+		populateSession(sm, 8, 6000); // ~24,000 tokens total
+		const settings = { ...DEFAULT_COMPACTION_SETTINGS, keepRecentTokens: 6000 };
+
+		const plan = prepareCompactionForStaging(sm.getBranch(), settings);
+		expect(plan).toBeDefined();
+		expect(plan).not.toBe("already_fresh");
+		if (!plan || plan === "already_fresh") throw new Error("expected plan");
+
+		const staged = buildStagedCompactionCheckpoint(plan, {
+			summary: "## Goal\nStaged summary\n\n<read-files>\nsrc/file_0.ts\n</read-files>",
+			firstKeptEntryId: plan.preparation.firstKeptEntryId,
+			tokensBefore: plan.preparation.tokensBefore,
+			usage: zeroUsage,
+		});
+		expect(stripFormattedFileOperations(staged.rawSummary)).toBe("## Goal\nStaged summary");
+		expect(staged.formattedSummary).toContain("<read-files>");
+
+		// Re-staging immediately reports "already_fresh"
+		expect(prepareCompactionForStaging(sm.getBranch(), settings, staged)).toBe("already_fresh");
+
+		// Add 2 normal turns (~6,000 tokens <= 28,000 instant budget) -> resolves as "instant"
+		populateSession(sm, 2, 6000);
+		const instantRes = resolveCompactionWithStage(sm.getBranch(), settings, staged);
+		expect(instantRes?.kind).toBe("instant");
+
+		// Add 10 huge turns (~45,000 tokens > 28,000 instant budget) -> resolves as "delta" summarizing ONLY new turns
+		populateSession(sm, 10, 9000);
+		const deltaRes = resolveCompactionWithStage(sm.getBranch(), settings, staged);
+		expect(deltaRes?.kind).toBe("delta");
+		if (deltaRes?.kind === "delta") {
+			expect(deltaRes.plan.preparation.previousSummary).toBe("## Goal\nStaged summary");
+			// 12 messages were already summarized in `staged` (out of 38 total before cut), leaving only the 26 new delta messages!
+			expect(deltaRes.plan.preparation.messagesToSummarize.length).toBe(26);
+		}
+	});
+
+	it("disables <think> on OpenAI/PGX summarization, aborts in-flight background staging on prompt(), and swaps instantly at compact()", async () => {
+		const tempDir = join(tmpdir(), `pi-staged-compact-${Date.now()}`);
+		mkdirSync(tempDir, { recursive: true });
+		try {
+			const sm = SessionManager.inMemory();
+			populateSession(sm, 6, 8000);
+			const settingsManager = SettingsManager.inMemory({
+				compaction: { enabled: false, reserveTokens: 16384, keepRecentTokens: 8000 },
+			});
+			const authStorage = AuthStorage.create(join(tempDir, "auth.json"));
+			await authStorage.modify("pgx", async () => ({ type: "api_key", key: "test-key" }));
+			const modelRegistry = await createModelRegistry(authStorage, tempDir);
+
+			let streamCalls = 0;
+			const seenReasoningEfforts: Array<unknown> = [];
+			const seenMaxTokens: Array<unknown> = [];
+			let holdBackgroundCall = true;
+			let sawBackgroundAbort = false;
+
+			const customStreamFn = (_model: Model<any>, _ctx: any, opts: any) => {
+				streamCalls += 1;
+				seenReasoningEfforts.push(opts?.reasoning);
+				seenMaxTokens.push(opts?.maxTokens);
+				const stream = createAssistantMessageEventStream();
+				if (holdBackgroundCall) {
+					opts?.signal?.addEventListener("abort", () => {
+						sawBackgroundAbort = true;
+						const errMsg: AssistantMessage = {
+							role: "assistant",
+							content: [],
+							api: "openai-completions",
+							provider: "pgx",
+							model: pgxModel.id,
+							usage: zeroUsage,
+							stopReason: "aborted",
+							errorMessage: "aborted",
+							timestamp: Date.now(),
+						};
+						stream.push({ type: "error", reason: "aborted", error: errMsg });
+					});
+					return stream;
+				}
+				queueMicrotask(() => {
+					const okMsg: AssistantMessage = {
+						role: "assistant",
+						content: [{ type: "text", text: "## Goal\nPre-staged fast summary" }],
+						api: "openai-completions",
+						provider: "pgx",
+						model: pgxModel.id,
+						usage: zeroUsage,
+						stopReason: "stop",
+						timestamp: Date.now(),
+					};
+					stream.push({ type: "done", reason: "stop", message: okMsg });
+				});
+				return stream;
+			};
+
+			const agent = new Agent({
+				streamFn: customStreamFn as any,
+				initialState: {
+					model: pgxModel,
+					thinkingLevel: "xhigh",
+					systemPrompt: "Test",
+					tools: [],
+				},
+			});
+
+			const session = new AgentSession({
+				agent,
+				cwd: tempDir,
+				sessionManager: sm,
+				settingsManager,
+				modelRuntime: getModelRuntime(modelRegistry),
+				resourceLoader: createTestResourceLoader(),
+			});
+
+			// 1. Start background staging and immediately abort via abortBackgroundCompaction() (as Enter/prompt does)
+			const inFlightPromise = session.stageBackgroundCompaction();
+			await new Promise((r) => setTimeout(r, 10));
+			expect(session.getStagedCompactionStatus().inFlight).toBe(true);
+			session.abortBackgroundCompaction();
+			expect(await inFlightPromise).toBe(false);
+			expect(sawBackgroundAbort).toBe(true);
+			expect(session.getStagedCompactionStatus().staged).toBe(false);
+			// Verify reasoning was disabled ("off" -> options.reasoning === undefined) despite session thinkingLevel === "xhigh",
+			// and maxTokens has 16384 headroom so summaries never hit the old 4096 length cap!
+			expect(seenReasoningEfforts[0]).toBeUndefined();
+			expect(seenMaxTokens[0]).toBe(16384);
+
+			// 2. Complete background staging while idle, then verify session.compact() swaps with 0 extra LLM calls!
+			holdBackgroundCall = false;
+			const callsBeforeStage = streamCalls;
+			expect(await session.stageBackgroundCompaction()).toBe(true);
+			expect(streamCalls).toBe(callsBeforeStage + 1);
+			expect(session.getStagedCompactionStatus().staged).toBe(true);
+
+			const callsBeforeCompact = streamCalls;
+			const compactRes = await session.compact();
+			expect(streamCalls).toBe(callsBeforeCompact); // 0 LLM calls during foreground compact()!
+			expect(compactRes.summary).toContain("Pre-staged fast summary");
+			expect(session.getStagedCompactionStatus().staged).toBe(false);
+
+			session.dispose();
+		} finally {
+			rmSync(tempDir, { recursive: true, force: true });
+		}
+	});
+
+	it("scopes greedy local summarization options to local/LAN providers and scales instant delta to contextWindow", () => {
+		expect(isLocalOpenAiSummarizationModel(pgxModel)).toBe(true);
+		expect(
+			isLocalOpenAiSummarizationModel({
+				...pgxModel,
+				provider: "custom-lan",
+				baseUrl: "http://thinkstationpgx.local:8432/v1",
+			}),
+		).toBe(true);
+		expect(
+			isLocalOpenAiSummarizationModel({
+				...pgxModel,
+				provider: "openai",
+				id: "o3",
+				baseUrl: "https://api.openai.com/v1",
+			}),
+		).toBe(false);
+		expect(
+			isLocalOpenAiSummarizationModel({
+				...pgxModel,
+				api: "anthropic-messages",
+				provider: "anthropic",
+				baseUrl: "https://api.anthropic.com",
+				samplingParams: { temperature: 1.0 },
+			}),
+		).toBe(false);
+
+		expect(computeMaxInstantStagedDeltaTokens(262_144)).toBe(28_000);
+		expect(computeMaxInstantStagedDeltaTokens(65_536)).toBe(7_864);
+		expect(computeMaxInstantStagedDeltaTokens(32_768)).toBe(3_932);
+	});
+
+	it("handles split-turn deltas cleanly for both overflow/foreground compaction and background whole-turn roll-forward", () => {
+		const sm = SessionManager.inMemory();
+		// Seed 4 normal turns then stage the older prefix
+		populateSession(sm, 4, 6000);
+		const settings = { ...DEFAULT_COMPACTION_SETTINGS, keepRecentTokens: 4500 };
+		const initialPlan = prepareCompactionForStaging(sm.getBranch(), settings);
+		expect(initialPlan).toBeDefined();
+		expect(initialPlan).not.toBe("already_fresh");
+		if (!initialPlan || initialPlan === "already_fresh") throw new Error("expected initial staging plan");
+
+		const staged = buildStagedCompactionCheckpoint(initialPlan, {
+			summary: "## Goal\nInitial staged summary",
+			firstKeptEntryId: initialPlan.preparation.firstKeptEntryId,
+			tokensBefore: initialPlan.preparation.tokensBefore,
+			usage: zeroUsage,
+		});
+
+		// Add 2 more settled whole turns, then 1 giant multi-step split turn (user + 6 large assistant/tool steps)
+		populateSession(sm, 2, 6000);
+		sm.appendMessage({
+			role: "user",
+			content: [{ type: "text", text: `Giant split turn start ${"g".repeat(12_000)}` }],
+			timestamp: 5000,
+		});
+		for (let step = 0; step < 6; step++) {
+			sm.appendMessage({
+				role: "assistant",
+				content: [
+					{ type: "text", text: `Split step ${step} ${"s".repeat(12_000)}` },
+					{ type: "toolCall", id: `split-${step}`, name: "read", arguments: { path: `src/split_${step}.ts` } },
+				],
+				api: "openai-completions",
+				provider: "pgx",
+				model: pgxModel.id,
+				usage: zeroUsage,
+				stopReason: "toolUse",
+				timestamp: 5001 + step * 2,
+			});
+			sm.appendMessage({
+				role: "toolResult",
+				toolCallId: `split-${step}`,
+				toolName: "read",
+				content: [{ type: "text", text: `Result ${step} ${"r".repeat(12_000)}` }],
+				isError: false,
+				timestamp: 5002 + step * 2,
+			});
+		}
+
+		// Background roll-forward must clamp to clean whole-turn boundary so built checkpoint validates immediately!
+		const rollPlan = prepareCompactionForStaging(sm.getBranch(), settings, staged, 4000);
+		expect(rollPlan).toBeDefined();
+		expect(rollPlan).not.toBe("already_fresh");
+		if (!rollPlan || rollPlan === "already_fresh") throw new Error("expected roll-forward plan");
+		expect(rollPlan.preparation.isSplitTurn).toBe(false);
+		expect(rollPlan.preparation.turnPrefixMessages).toHaveLength(0);
+
+		const rolledStage = buildStagedCompactionCheckpoint(rollPlan, {
+			summary: "## Goal\nRolled whole-turn summary",
+			firstKeptEntryId: rollPlan.preparation.firstKeptEntryId,
+			tokensBefore: rollPlan.preparation.tokensBefore,
+			usage: zeroUsage,
+		});
+		// Rolled stage must resolve cleanly (previously failed prefix/firstKeptEntryId invariant)
+		const afterRollBg = prepareCompactionForStaging(sm.getBranch(), settings, rolledStage, 4000);
+		expect(afterRollBg).toBe("already_fresh");
+
+		// Overflow resolution (maxInstantDeltaTokens = -1) must NEVER take "instant" over the giant split turn;
+		// it must emit a split-turn delta summarizing the giant turn's prefix while reusing rolledStage.rawSummary.
+		const overflowRes = resolveCompactionWithStage(sm.getBranch(), settings, rolledStage, -1);
+		expect(overflowRes?.kind).toBe("delta");
+		if (overflowRes?.kind === "delta") {
+			expect(overflowRes.plan.preparation.isSplitTurn).toBe(true);
+			expect(overflowRes.plan.preparation.messagesToSummarize).toHaveLength(0);
+			expect(overflowRes.plan.preparation.turnPrefixMessages.length).toBeGreaterThan(0);
+			expect(overflowRes.plan.preparation.previousSummary).toBe("## Goal\nRolled whole-turn summary");
+		}
+	});
+
+	it("preserves recovery omission suffix even when keepRecentTokens >= 4000", () => {
+		const sm = SessionManager.inMemory();
+		populateSession(sm, 3, 8000);
+		const lastUserId = sm.appendMessage({
+			role: "user",
+			content: [{ type: "text", text: `Prompt that overflowed ${"p".repeat(20_000)}` }],
+			timestamp: 9000,
+		});
+		const failedAsstId = sm.appendMessage({
+			role: "assistant",
+			content: [{ type: "text", text: "partial overflow" }],
+			api: "openai-completions",
+			provider: "pgx",
+			model: pgxModel.id,
+			usage: zeroUsage,
+			stopReason: "error",
+			errorMessage: "context length exceeded",
+			timestamp: 9001,
+		});
+		sm.appendContextEdit(failedAsstId, null);
+
+		const prep = prepareCompaction(sm.getBranch(), { ...DEFAULT_COMPACTION_SETTINGS, keepRecentTokens: 4500 });
+		expect(prep).toBeDefined();
+		// Cut must advance past lastUserId (onto failedAsstId) rather than snapping back to lastUserId
+		expect(prep?.firstKeptEntryId).not.toBe(lastUserId);
+		expect(prep?.firstKeptEntryId).toBe(failedAsstId);
 	});
 });

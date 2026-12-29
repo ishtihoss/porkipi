@@ -206,3 +206,4 @@ PorkiPi is a fork of **[`earendil-works/pi`](https://github.com/earendil-works/p
 
 - **Security:** See [SECURITY.md](SECURITY.md) for threat model and private vulnerability reporting.
 - **Contributing:** See [CONTRIBUTING.md](CONTRIBUTING.md) and [CODE_OF_CONDUCT.md](CODE_OF_CONDUCT.md). Open Compaction Protocol engine adapters (`mlx-lm`, `SGLang`, `vLLM`, `llama.cpp`), new local model profiles, and telemetry improvements are especially welcome.
+- **Organization:** Developed and maintained by **Forge Analytics & Systems Inc.** ([porkicoder.com](https://porkicoder.com) · [ishti.dev](https://ishti.dev) · `ishti@porkicoder.com`).

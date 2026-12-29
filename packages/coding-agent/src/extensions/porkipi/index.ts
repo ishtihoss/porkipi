@@ -34,6 +34,7 @@ import { editInExternalEditor, stopForExternalEditor } from "../../modes/interac
 import {
 	appendWorklogEntry,
 	applySystemPromptOverride,
+	type BackgroundCompactionUiState,
 	buildExplainTabContent,
 	buildLearningMicroInsight,
 	type CompactionExplainInfo,
@@ -59,6 +60,7 @@ import {
 	formatLiveToolOutputLine,
 	formatMemBytes,
 	formatRollingThoughtLines,
+	formatToolBgCompactionStatus,
 	formatTurnSummaryLine,
 	formatWorklogTime,
 	inspectBashCommandMeta,
@@ -325,12 +327,72 @@ export default function porkipiExtension(pi: ExtensionAPI) {
 	let sawCompletedAssistantTurn = false;
 	let autoCompactInFlight = false;
 	let bgStageDebounceTimer: ReturnType<typeof setTimeout> | undefined;
+	let bgStageIdlePollTimer: ReturnType<typeof setInterval> | undefined;
+	let lastManagedWorkingMessage: string | undefined;
+
+	const stopIdleBgRenderPoll = (): void => {
+		if (bgStageIdlePollTimer) {
+			clearInterval(bgStageIdlePollTimer);
+			bgStageIdlePollTimer = undefined;
+		}
+	};
+
+	const getBgCompactionUiState = (ctx?: ExtensionContext): BackgroundCompactionUiState | undefined => {
+		const st = (ctx ?? activeCtx)?.getStagedCompactionStatus?.();
+		if (!st) return undefined;
+		return {
+			inFlight: Boolean(st.inFlight),
+			prewarmInFlight: Boolean(st.prewarmInFlight),
+			staged: Boolean(st.staged),
+			prewarmed: Boolean(st.prewarmed),
+			autoCompactPercent: config.autoCompactPercent,
+		};
+	};
+
+	const syncBgStageWorkingMessage = (ctx?: ExtensionContext, forceClear = false): void => {
+		const target = ctx ?? activeCtx;
+		if (!target?.hasUI) return;
+		let desired: string | undefined;
+		if (!forceClear && telemetry.phase === "tool" && activeTools.size > 0) {
+			const primaryTool = telemetry.activeToolName ?? pickPrimaryActiveTool()?.toolName;
+			const bgUi = formatToolBgCompactionStatus(primaryTool, getBgCompactionUiState(target));
+			if (bgUi?.activeOnGpu) {
+				desired = bgUi.statusMessage;
+			}
+		}
+		if (desired !== lastManagedWorkingMessage) {
+			lastManagedWorkingMessage = desired;
+			target.ui.setWorkingMessage(desired);
+		}
+	};
+
+	const startIdleBgRenderPoll = (ctx: ExtensionContext): void => {
+		if (!ctx.hasUI || process.env.VITEST) return;
+		stopIdleBgRenderPoll();
+		const startedAt = Date.now();
+		let lastActiveAt = startedAt;
+		bgStageIdlePollTimer = setInterval(() => {
+			const now = Date.now();
+			const st = ctx.getStagedCompactionStatus?.();
+			const active = Boolean(st?.inFlight || st?.prewarmInFlight);
+			if (active) lastActiveAt = now;
+			requestRenderRef?.();
+			// Stop once both staging and post-stage pre-warm settle (allowing for the 1.5s handoff timer).
+			if ((!active && (st?.prewarmed || now - lastActiveAt > 3000)) || now - startedAt > 120_000) {
+				stopIdleBgRenderPoll();
+			}
+		}, 500);
+		if (typeof bgStageIdlePollTimer.unref === "function") bgStageIdlePollTimer.unref();
+	};
+
 	const cancelBgStageTimer = (ctx?: ExtensionContext): void => {
 		if (bgStageDebounceTimer) {
 			clearTimeout(bgStageDebounceTimer);
 			bgStageDebounceTimer = undefined;
 		}
+		stopIdleBgRenderPoll();
 		ctx?.abortBackgroundCompaction?.();
+		syncBgStageWorkingMessage(ctx, true);
 	};
 	let pendingMidTaskAutoCompact = false;
 	let lastPostCompactPercent: number | undefined;
@@ -1115,6 +1177,14 @@ export default function porkipiExtension(pi: ExtensionAPI) {
 							? ` · edited ${toolLive.recentTouchedFile.name} ${formatDurationCompact(Math.max(0, now - toolLive.recentTouchedFile.mtimeMs))} ago`
 							: "";
 
+					const bgUi = formatToolBgCompactionStatus(toolLive.toolName, getBgCompactionUiState(ctx));
+					const bgNote = bgUi
+						? thm.fg("borderMuted", " · ") +
+							(bgUi.activeOnGpu
+								? thm.bold(thm.fg(bgUi.tone, bgUi.statusMessage))
+								: thm.fg(bgUi.tone, bgUi.statusMessage))
+						: "";
+
 					const line1 =
 						thm.bold(thm.fg("warning", `${spin} ${label}${extraCount}`)) +
 						" " +
@@ -1124,6 +1194,7 @@ export default function porkipiExtension(pi: ExtensionAPI) {
 						thm.bold(thm.fg("text", timePart)) +
 						thm.fg("borderMuted", " · ") +
 						thm.fg("mdLink", `${ioPart}${touchedNote}`) +
+						bgNote +
 						thm.fg("borderMuted", " · ") +
 						thm.fg("dim", "Esc aborts");
 
@@ -1241,6 +1312,7 @@ export default function porkipiExtension(pi: ExtensionAPI) {
 			}
 			if (activeTools.size > 0) {
 				toolSpinnerFrame = (toolSpinnerFrame + 1) % 1000;
+				syncBgStageWorkingMessage(ctx);
 				toolWidgetRenderRef?.();
 			}
 			requestRenderRef?.();
@@ -1309,12 +1381,24 @@ export default function porkipiExtension(pi: ExtensionAPI) {
 				}
 				if (telemetry.phase === "tool") {
 					const secs = formatDurationCompact(now - (telemetry.toolStartedAt ?? now));
-					return (
-						thm.bold(thm.fg("warning", `TOOL ${telemetry.activeToolName ?? "tool"}`)) + thm.fg("dim", ` ${secs}`)
-					);
+					const toolName = telemetry.activeToolName ?? "tool";
+					const bgUi = formatToolBgCompactionStatus(toolName, getBgCompactionUiState(ctx));
+					const bgBadge = bgUi
+						? thm.fg("borderMuted", " · ") +
+							(bgUi.activeOnGpu
+								? thm.bold(thm.fg(bgUi.tone, bgUi.badgeLabel))
+								: thm.fg(bgUi.tone, bgUi.badgeLabel))
+						: "";
+					return thm.bold(thm.fg("warning", `TOOL ${toolName}`)) + thm.fg("dim", ` ${secs}`) + bgBadge;
 				}
 				// Idle: show last turn PGX telemetry
 				const parts: string[] = [thm.fg("accent", "READY")];
+				const idleBg = getBgCompactionUiState(ctx);
+				if (idleBg?.inFlight) {
+					parts.push(thm.bold(thm.fg("accent", "BG COMPACT")));
+				} else if (idleBg?.prewarmInFlight) {
+					parts.push(thm.bold(thm.fg("mdLink", "KV PREWARM")));
+				}
 				const lt = telemetry.lastTurn;
 				if (telemetry.lastDecodeTokPerSec !== undefined && telemetry.lastDecodeTokPerSec > 0) {
 					parts.push(thm.fg("mdLink", `${telemetry.lastDecodeTokPerSec.toFixed(1)} t/s`));
@@ -1590,6 +1674,7 @@ export default function porkipiExtension(pi: ExtensionAPI) {
 							const liveEstTok = liveChars > 0 ? Math.max(1, Math.round(liveChars / 4)) : undefined;
 							const liveTps =
 								liveEstTok && liveElapsedMs >= 100 ? liveEstTok / (liveElapsedMs / 1000) : undefined;
+							const bgCompaction = getBgCompactionUiState(ctx);
 							const insight = buildLearningMicroInsight(telemetry.lastTurn, telemetry.completedTurnCount, {
 								phase: telemetry.phase,
 								elapsedMs: liveElapsedMs,
@@ -1598,10 +1683,13 @@ export default function porkipiExtension(pi: ExtensionAPI) {
 								activeToolName: telemetry.activeToolName,
 								contextTokens: ctxTokens,
 								contextWindow: ctxWindow,
+								bgCompaction,
 							});
-							const learnLabel = telemetry.phase === "idle" ? "learn" : "live";
+							const bgActiveIdle =
+								telemetry.phase === "idle" && Boolean(bgCompaction?.inFlight || bgCompaction?.prewarmInFlight);
+							const learnLabel = telemetry.phase === "idle" && !bgActiveIdle ? "learn" : "live";
 							const learnLine =
-								thm.fg(telemetry.phase === "idle" ? "mdLink" : "accent", learnLabel) +
+								thm.fg(telemetry.phase === "idle" && !bgActiveIdle ? "mdLink" : "accent", learnLabel) +
 								thm.fg("borderMuted", " // ") +
 								thm.fg("dim", insight) +
 								thm.fg("borderMuted", " · ") +
@@ -1641,6 +1729,7 @@ export default function porkipiExtension(pi: ExtensionAPI) {
 		telemetry.loopAlert = undefined;
 		telemetry.stallAlert = undefined;
 		lastLoopCheckChars = 0;
+		syncBgStageWorkingMessage(ctx, true);
 		clearThinkingWidget(ctx);
 		clearAlertWidget(ctx);
 		clearToolWidget(ctx);
@@ -2466,9 +2555,18 @@ export default function porkipiExtension(pi: ExtensionAPI) {
 						return;
 					}
 					const t0 = Date.now();
-					void ctx
-						.stageBackgroundCompaction?.({ allowDuringToolExecution: true })
-						.then((stagedOk) => {
+					const stagePromise = ctx.stageBackgroundCompaction?.({ allowDuringToolExecution: true });
+					if (ctx.getStagedCompactionStatus?.().inFlight) {
+						syncBgStageWorkingMessage(ctx);
+						recordWorklog(
+							"COMPACT",
+							`[STAGE] gpu compacting while ${event.toolName} runs at ${pctNow.toFixed(0)}% (≥${toolStagePct}% tool-downtime target) — KV-forking older turns on idle GPU`,
+						);
+						toolWidgetRenderRef?.();
+						requestRenderRef?.();
+					}
+					void stagePromise
+						?.then((stagedOk) => {
 							if (!stagedOk) return;
 							const elapsed = Date.now() - t0;
 							const status = ctx.getStagedCompactionStatus?.();
@@ -2476,9 +2574,13 @@ export default function porkipiExtension(pi: ExtensionAPI) {
 								"COMPACT",
 								`[STAGE] Silently pre-staged ${status?.summarizedEntries ?? 0} older entries during ${event.toolName} execution at ${pctNow.toFixed(0)}% (≥${toolStagePct}% tool-downtime target) in ${formatDurationCompact(elapsed)} — ${config.autoCompactPercent}% auto-compact ready for instant swap`,
 							);
-							requestRenderRef?.();
 						})
-						.catch(() => {});
+						.catch(() => {})
+						.finally(() => {
+							syncBgStageWorkingMessage(ctx);
+							toolWidgetRenderRef?.();
+							requestRenderRef?.();
+						});
 				}, debounceMs);
 				if (typeof bgStageDebounceTimer.unref === "function") bgStageDebounceTimer.unref();
 			}
@@ -2710,9 +2812,14 @@ export default function porkipiExtension(pi: ExtensionAPI) {
 				bgStageDebounceTimer = undefined;
 				if (!ctx.isIdle() || ctx.hasPendingMessages() || autoCompactInFlight) return;
 				const t0 = Date.now();
-				void ctx
-					.stageBackgroundCompaction?.()
-					.then((stagedOk) => {
+				const stagePromise = ctx.stageBackgroundCompaction?.();
+				const stNow = ctx.getStagedCompactionStatus?.();
+				if (stNow && (stNow.inFlight || stNow.prewarmInFlight || (stNow.staged && !stNow.prewarmed))) {
+					startIdleBgRenderPoll(ctx);
+					requestRenderRef?.();
+				}
+				void stagePromise
+					?.then((stagedOk) => {
 						if (!stagedOk) return;
 						const elapsed = Date.now() - t0;
 						const status = ctx.getStagedCompactionStatus?.();
@@ -2720,10 +2827,14 @@ export default function porkipiExtension(pi: ExtensionAPI) {
 							"COMPACT",
 							`[STAGE] Silently pre-staged ${status?.summarizedEntries ?? 0} older entries at ${pctNow.toFixed(0)}% (≥${stagePctTarget}% stage target) in ${formatDurationCompact(elapsed)} — ${config.autoCompactPercent}% auto-compact ready for instant swap`,
 						);
-						requestRenderRef?.();
+						startIdleBgRenderPoll(ctx);
 					})
-					.catch(() => {});
+					.catch(() => {})
+					.finally(() => {
+						requestRenderRef?.();
+					});
 			}, 450);
+			if (typeof bgStageDebounceTimer.unref === "function") bgStageDebounceTimer.unref();
 		}
 	});
 

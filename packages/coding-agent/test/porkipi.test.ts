@@ -27,6 +27,7 @@ import {
 	formatLiveToolOutputLine,
 	formatRollingThoughtLines,
 	formatSystemPromptLines,
+	formatToolBgCompactionStatus,
 	formatTurnSummaryLine,
 	formatWorklogTime,
 	inspectBashCommandMeta,
@@ -390,7 +391,7 @@ describe("PorkiPi PGX / Muse extension helpers", () => {
 			},
 		});
 		expect(compactView.lines.join("\n")).toContain("Auto-compact: ON at 50% HUD");
-		expect(compactView.lines.join("\n")).toContain("KV Cache reset");
+		expect(compactView.lines.join("\n")).toContain("Zero-Pause KV-Fork Compaction");
 		expect(compactView.lines.join("\n")).toContain("134k tok → ~22k tok");
 
 		// Auto-compact trigger logic + hysteresis + monotonic live progress bar
@@ -1020,5 +1021,64 @@ describe("PorkiPi PGX / Muse extension helpers", () => {
 			changed: ["added.ts", "b.ts"],
 			removed: ["deleted.ts"],
 		});
+
+		// Live GPU-compacting-while-tool-runs HUD status copy
+		const compactingUi = formatToolBgCompactionStatus("bash", {
+			inFlight: true,
+			prewarmInFlight: false,
+			staged: false,
+			prewarmed: false,
+			autoCompactPercent: 70,
+		});
+		expect(compactingUi?.statusMessage).toBe("gpu compacting while bash runs");
+		expect(compactingUi?.badgeLabel).toBe("GPU COMPACTING");
+		expect(compactingUi?.activeOnGpu).toBe(true);
+		expect(
+			buildLearningMicroInsight(undefined, 0, {
+				phase: "tool",
+				activeToolName: "bash",
+				bgCompaction: {
+					inFlight: true,
+					prewarmInFlight: false,
+					staged: false,
+					prewarmed: false,
+					autoCompactPercent: 70,
+				},
+			}),
+		).toContain("gpu compacting while bash runs");
+
+		const prewarmUi = formatToolBgCompactionStatus("bash", {
+			inFlight: false,
+			prewarmInFlight: true,
+			staged: true,
+			prewarmed: false,
+			autoCompactPercent: 70,
+		});
+		expect(prewarmUi?.statusMessage).toBe("gpu pre-warming KV while bash runs");
+		expect(prewarmUi?.badgeLabel).toBe("GPU PREWARM");
+		expect(prewarmUi?.activeOnGpu).toBe(true);
+
+		const readyUi = formatToolBgCompactionStatus("bash", {
+			inFlight: false,
+			prewarmInFlight: false,
+			staged: true,
+			prewarmed: true,
+			autoCompactPercent: 70,
+		});
+		expect(readyUi?.badgeLabel).toBe("KV READY");
+		expect(readyUi?.activeOnGpu).toBe(false);
+
+		expect(
+			buildLearningMicroInsight(undefined, 0, {
+				phase: "idle",
+				bgCompaction: {
+					inFlight: true,
+					prewarmInFlight: false,
+					staged: false,
+					prewarmed: false,
+					autoCompactPercent: 70,
+				},
+			}),
+		).toContain("[BG COMPACT]");
 	});
 });

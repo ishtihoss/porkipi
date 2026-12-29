@@ -18,6 +18,7 @@ import {
 	computeRetrievalSyncDelta,
 	computeRooflineStats,
 	computeTokenEntropyFromTopLogprobs,
+	computeToolDowntimeStagePercent,
 	DEFAULT_PORKIPI_CONFIG,
 	detectModelProfile,
 	detectReasoningLoop,
@@ -42,6 +43,7 @@ import {
 	renderPulseBar,
 	resolveExplainTabId,
 	resolveModelArchSpec,
+	resolveRetrievalStatusUrl,
 	resolveRetrievalSyncUrl,
 	SYSTEM_PROMPT_APPEND_FILE_HEADER,
 	SYSTEM_PROMPT_APPEND_HEADER,
@@ -891,10 +893,45 @@ describe("PorkiPi PGX / Muse extension helpers", () => {
 		expect(KEYBINDINGS["app.system.applySession"].defaultKeys).toEqual(["ctrl+enter", "alt+enter"]);
 		expect(KEYBINDINGS["app.system.reset"].defaultKeys).toBe("ctrl+r");
 
-		// 55% idle background compaction staging threshold for 70% auto-compaction
+		// 55% idle background compaction staging threshold & 45% tool-downtime threshold for 70% auto-compaction
 		expect(computeBackgroundStagePercent(70)).toBe(55);
 		expect(computeBackgroundStagePercent(0)).toBe(0);
 		expect(computeBackgroundStagePercent(25)).toBe(15);
+		expect(computeToolDowntimeStagePercent(70)).toBe(45);
+		expect(computeToolDowntimeStagePercent(0)).toBe(0);
+		expect(computeToolDowntimeStagePercent(30)).toBe(15);
+		expect(
+			shouldTriggerBackgroundStage({
+				autoCompactPercent: 70,
+				contextPercent: 46.5,
+				contextTokens: 121_900,
+				contextWindow: 262_144,
+				sawCompletedAssistantTurn: true,
+				isIdle: true,
+				hasPendingMessages: false,
+				inFlight: false,
+				mode: "tool",
+			}),
+		).toBe(true);
+		expect(
+			shouldTriggerBackgroundStage({
+				autoCompactPercent: 70,
+				contextPercent: 44.0,
+				contextTokens: 115_300,
+				contextWindow: 262_144,
+				sawCompletedAssistantTurn: true,
+				isIdle: true,
+				hasPendingMessages: false,
+				inFlight: false,
+				mode: "tool",
+			}),
+		).toBe(false);
+		expect(resolveRetrievalStatusUrl("http://thinkstationpgx-023f.local:8432/v1")).toBe(
+			"http://thinkstationpgx-023f.local:8432/v1/retrieval/status",
+		);
+		expect(resolveRetrievalStatusUrl("http://thinkstationpgx-023f.local:8432/")).toBe(
+			"http://thinkstationpgx-023f.local:8432/v1/retrieval/status",
+		);
 		expect(
 			shouldTriggerBackgroundStage({
 				autoCompactPercent: 70,

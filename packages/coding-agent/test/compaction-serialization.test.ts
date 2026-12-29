@@ -1065,6 +1065,22 @@ describe("Idle background compaction staging & instant swap", () => {
 				{ kind: "prewarm", content: forcedPrompt, toolsCount: 1 },
 			]);
 
+			// Calling stageBackgroundCompaction again when already fresh & prewarmed is a no-op
+			expect(await session.stageBackgroundCompaction({ allowDuringToolExecution: true })).toBe(false);
+			expect(seenSystemHeaders).toHaveLength(2);
+
+			// If an earlier prewarm was aborted before completion, the next already-fresh call resumes prewarm
+			session.clearStagedCompaction();
+			expect(await session.stageBackgroundCompaction({ allowDuringToolExecution: true })).toBe(true);
+			// Abort immediately before the 350ms prewarm timer fires
+			session.abortBackgroundCompaction();
+			expect(session.getStagedCompactionStatus().staged).toBe(true);
+			expect(session.getStagedCompactionStatus().prewarmed).toBe(false);
+			expect(await session.stageBackgroundCompaction({ allowDuringToolExecution: true })).toBe(false);
+			await new Promise((r) => setTimeout(r, 550));
+			expect(session.getStagedCompactionStatus().prewarmed).toBe(true);
+			expect(seenSystemHeaders.filter((h) => h.kind === "prewarm")).toHaveLength(2);
+
 			session.dispose();
 		} finally {
 			rmSync(tempDir, { recursive: true, force: true });

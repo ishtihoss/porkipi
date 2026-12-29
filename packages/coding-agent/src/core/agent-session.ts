@@ -3212,7 +3212,8 @@ export class AgentSession {
 			this.pendingMessageCount > 0 ||
 			this._promptPreflightCount > 0 ||
 			this.isCompacting ||
-			this._bgCompactionAbortController !== undefined
+			this._bgCompactionAbortController !== undefined ||
+			this._bgPrewarmAbortController !== undefined
 		) {
 			return false;
 		}
@@ -3221,9 +3222,31 @@ export class AgentSession {
 
 		const settings = this.settingsManager.getCompactionSettings(model);
 		const maxInstantDelta = computeMaxInstantStagedDeltaTokens(model.contextWindow);
+		// Refresh/roll forward background stages proactively at 65% of the instant-swap delta cap
+		// (e.g. ~18.2k vs 28k on 262k context) so early 45-55% stages always stay fresh at 70%.
+		const stageRefreshDelta = Math.max(2000, Math.floor(maxInstantDelta * 0.65));
 		const pathEntries = this.sessionManager.getBranch();
-		const plan = prepareCompactionForStaging(pathEntries, settings, this._stagedCompaction, maxInstantDelta);
-		if (!plan || plan === "already_fresh") {
+		const plan = prepareCompactionForStaging(pathEntries, settings, this._stagedCompaction, stageRefreshDelta);
+		if (!plan) {
+			return false;
+		}
+		if (plan === "already_fresh") {
+			// If an earlier post-stage KV pre-warm was interrupted by a keystroke or quick tool exit,
+			// resume pre-warming the already-fresh staged branch during this idle / tool-downtime window.
+			if (
+				this._stagedCompaction &&
+				!this._stagedPrewarmed &&
+				!this._bgPrewarmAbortController &&
+				!this._bgPrewarmTimer &&
+				isPgxPrefixForkModel(model)
+			) {
+				this._schedulePostStagePrewarm(
+					this._stagedCompaction,
+					model,
+					allowDuringToolExecution ? 350 : 1500,
+					allowDuringToolExecution,
+				);
+			}
 			return false;
 		}
 

@@ -45,6 +45,7 @@ import {
 	computeRetrievalSyncDelta,
 	computeRooflineStats,
 	computeTokenEntropyFromTopLogprobs,
+	computeToolDowntimeStagePercent,
 	DEFAULT_PORKIPI_CONFIG,
 	type DescendantProcessInfo,
 	type DetectedModelProfile,
@@ -78,6 +79,7 @@ import {
 	renderPulseBar,
 	resolveExplainTabId,
 	resolveModelArchSpec,
+	resolveRetrievalStatusUrl,
 	resolveRetrievalSyncUrl,
 	type SystemPromptOverride,
 	serializeSystemPromptFile,
@@ -539,6 +541,7 @@ export default function porkipiExtension(pi: ExtensionAPI) {
 	let retrievalSyncPendingFull = false;
 	let retrievalSyncWorkspace = "";
 	let retrievalSyncedStamps = new Map<string, RetrievalFileStamp>();
+	let lastRetrievalStatusCheckAt = 0;
 
 	const stopRetrievalSyncTimer = () => {
 		if (retrievalSyncTimer) {
@@ -580,11 +583,72 @@ export default function porkipiExtension(pi: ExtensionAPI) {
 		}
 		retrievalSyncInFlight = true;
 		try {
+			const authHeaders: Record<string, string> = {};
+			try {
+				const resolved = await ctx.modelRegistry.getApiKeyAndHeaders(model);
+				if (resolved.ok) {
+					if (resolved.headers) {
+						for (const [k, v] of Object.entries(resolved.headers)) {
+							if (typeof v === "string") authHeaders[k] = v;
+						}
+					}
+					if (resolved.apiKey && !authHeaders.Authorization && !authHeaders.authorization) {
+						authHeaders.Authorization = `Bearer ${resolved.apiKey}`;
+					}
+				}
+			} catch {
+				// Proceed without auth header if local endpoint does not require one
+			}
+			const headers: Record<string, string> = { ...authHeaders, "Content-Type": "application/json" };
+
 			const workspaceChanged = retrievalSyncWorkspace !== cwd;
-			const isFull = fullRequested || workspaceChanged;
+			let isFull = fullRequested || workspaceChanged;
 			if (workspaceChanged) {
 				retrievalSyncedStamps = new Map();
 			}
+
+			// Self-heal Tier-2 workspace index when PGX restarts or swaps models overnight:
+			// probe GET /v1/retrieval/status at most once every 60s and upgrade to full sync if empty
+			// or if only another workspace is currently indexed on a freshly restarted server.
+			const statusUrl = resolveRetrievalStatusUrl(model?.baseUrl);
+			if (!isFull && statusUrl && Date.now() - lastRetrievalStatusCheckAt >= 60_000) {
+				const probeController = new AbortController();
+				const probeTimeout = setTimeout(() => probeController.abort(), 1500);
+				if (typeof probeTimeout.unref === "function") probeTimeout.unref();
+				try {
+					const statusRes = await fetch(statusUrl, {
+						method: "GET",
+						headers: authHeaders,
+						signal: probeController.signal,
+					});
+					if (statusRes.ok) {
+						lastRetrievalStatusCheckAt = Date.now();
+						const statusJson = (await statusRes.json()) as {
+							tier2_enabled?: boolean;
+							tier2_files?: number;
+							tier2_tokens?: number;
+							tier2_workspaces?: number;
+							active_workspace?: string;
+						};
+						const missingWorkspace =
+							(statusJson.tier2_workspaces ?? 0) === 0 ||
+							(statusJson.tier2_files ?? 0) === 0 ||
+							(statusJson.tier2_tokens ?? 0) <= 2 ||
+							((statusJson.tier2_workspaces ?? 0) === 1 &&
+								Boolean(statusJson.active_workspace) &&
+								statusJson.active_workspace !== cwd);
+						if (statusJson.tier2_enabled !== false && missingWorkspace) {
+							isFull = true;
+							retrievalSyncedStamps = new Map();
+						}
+					}
+				} catch {
+					// Keep previous sync state on transient network/model-asleep errors
+				} finally {
+					clearTimeout(probeTimeout);
+				}
+			}
+
 			const relFiles = await listWorkspaceGitFiles(cwd);
 			if (!relFiles || relFiles.length === 0) return;
 
@@ -607,23 +671,6 @@ export default function porkipiExtension(pi: ExtensionAPI) {
 			const delta = computeRetrievalSyncDelta(isFull ? new Map() : retrievalSyncedStamps, currentStamps);
 			if (!isFull && delta.changed.length === 0 && delta.removed.length === 0) {
 				return;
-			}
-
-			const headers: Record<string, string> = { "Content-Type": "application/json" };
-			try {
-				const resolved = await ctx.modelRegistry.getApiKeyAndHeaders(model);
-				if (resolved.ok) {
-					if (resolved.headers) {
-						for (const [k, v] of Object.entries(resolved.headers)) {
-							if (typeof v === "string") headers[k] = v;
-						}
-					}
-					if (resolved.apiKey && !headers.Authorization && !headers.authorization) {
-						headers.Authorization = `Bearer ${resolved.apiKey}`;
-					}
-				}
-			} catch {
-				// Proceed without auth header if local endpoint does not require one
 			}
 
 			const filesToSend: Array<{ path: string; text: string }> = [];
@@ -694,6 +741,7 @@ export default function porkipiExtension(pi: ExtensionAPI) {
 			if (allOk) {
 				retrievalSyncWorkspace = cwd;
 				retrievalSyncedStamps = currentStamps;
+				if (isFull) lastRetrievalStatusCheckAt = Date.now();
 			}
 		} catch {
 			// Best-effort background indexing: never interfere with live coding
@@ -2367,8 +2415,10 @@ export default function porkipiExtension(pi: ExtensionAPI) {
 		if (event.toolName === "bash") {
 			startToolProbeTimer();
 		}
-		// Opportunistically pre-stage & pre-warm 70% compaction on idle PGX cycles while local tools
-		// (e.g. 15-90s bash test/build/deploy commands) execute on Mac during multi-turn loops.
+		// Opportunistically pre-stage, roll forward, & pre-warm 70% compaction on idle PGX cycles
+		// while local tools (e.g. 2-12 minute bash runs) execute on Mac during multi-turn loops.
+		// Starts at 45% (with 6s debounce for early band, 1.2s once >= 55%) and rolls forward automatically
+		// whenever delta exceeds 65% of the instant-swap cap so 70% is always a 0ms swap.
 		if (
 			config.autoCompactPercent > 0 &&
 			ctx.stageBackgroundCompaction &&
@@ -2381,8 +2431,8 @@ export default function porkipiExtension(pi: ExtensionAPI) {
 			const ctxWindow = usage?.contextWindow ?? ctx.model?.contextWindow ?? 0;
 			const stageStatus = ctx.getStagedCompactionStatus?.();
 			if (
-				!stageStatus?.staged &&
 				!stageStatus?.inFlight &&
+				!stageStatus?.prewarmInFlight &&
 				shouldTriggerBackgroundStage({
 					autoCompactPercent: config.autoCompactPercent,
 					contextPercent: usage?.percent,
@@ -2394,13 +2444,16 @@ export default function porkipiExtension(pi: ExtensionAPI) {
 					inFlight: autoCompactInFlight,
 					stageInFlight: false,
 					lastPostCompactPercent,
+					mode: "tool",
 				})
 			) {
 				if (bgStageDebounceTimer) {
 					clearTimeout(bgStageDebounceTimer);
 				}
-				const stagePctTarget = computeBackgroundStagePercent(config.autoCompactPercent);
+				const idleStagePct = computeBackgroundStagePercent(config.autoCompactPercent);
+				const toolStagePct = computeToolDowntimeStagePercent(config.autoCompactPercent);
 				const pctNow = usage?.percent ?? (ctxWindow > 0 ? ((usage?.tokens ?? 0) / ctxWindow) * 100 : 0);
+				const debounceMs = pctNow >= idleStagePct ? 1200 : 6000;
 				bgStageDebounceTimer = setTimeout(() => {
 					bgStageDebounceTimer = undefined;
 					if (
@@ -2421,12 +2474,13 @@ export default function porkipiExtension(pi: ExtensionAPI) {
 							const status = ctx.getStagedCompactionStatus?.();
 							recordWorklog(
 								"COMPACT",
-								`[STAGE] Silently pre-staged ${status?.summarizedEntries ?? 0} older entries during ${event.toolName} execution at ${pctNow.toFixed(0)}% (≥${stagePctTarget}% stage target) in ${formatDurationCompact(elapsed)} — ${config.autoCompactPercent}% auto-compact ready for instant swap`,
+								`[STAGE] Silently pre-staged ${status?.summarizedEntries ?? 0} older entries during ${event.toolName} execution at ${pctNow.toFixed(0)}% (≥${toolStagePct}% tool-downtime target) in ${formatDurationCompact(elapsed)} — ${config.autoCompactPercent}% auto-compact ready for instant swap`,
 							);
 							requestRenderRef?.();
 						})
 						.catch(() => {});
-				}, 1200);
+				}, debounceMs);
+				if (typeof bgStageDebounceTimer.unref === "function") bgStageDebounceTimer.unref();
 			}
 		}
 		startTickTimer(ctx);
@@ -2479,6 +2533,9 @@ export default function porkipiExtension(pi: ExtensionAPI) {
 			telemetry.activeToolName = undefined;
 			telemetry.toolStartedAt = undefined;
 			clearToolWidget(ctx);
+			// Release any still-running tool-downtime background stage/prewarm right as the last tool
+			// finishes so PGX's worker is already free before the next turn's HTTP request arrives.
+			cancelBgStageTimer(ctx);
 		}
 		requestRenderRef?.();
 	});
@@ -2527,6 +2584,9 @@ export default function porkipiExtension(pi: ExtensionAPI) {
 
 	pi.on("turn_end", (event, ctx) => {
 		activeCtx = ctx;
+		if (Date.now() - lastRetrievalStatusCheckAt >= 60_000) {
+			scheduleWorkspaceRetrievalSync(ctx, { full: false, delayMs: 800 });
+		}
 		// During long autonomous tool loops, pause cleanly after tool results finish if we crossed the HUD auto-compact %
 		// so we compact immediately without sending a stray LLM request, then auto-resume work in agent_settled.
 		if (

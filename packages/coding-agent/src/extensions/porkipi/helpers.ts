@@ -7,7 +7,7 @@ import type { ThinkingLevel } from "@earendil-works/pi-agent-core";
 
 export type WatchdogMode = "warn" | "auto" | "off";
 
-export const PORKIPI_VERSION = "0.1.4";
+export const PORKIPI_VERSION = "0.1.5";
 export const PORKIPI_GITHUB_RELEASES_API = "https://api.github.com/repos/ishtihoss/porkipi/releases/latest";
 
 /**
@@ -123,21 +123,33 @@ export function shouldTriggerAutoCompact(input: AutoCompactCheckInput): boolean 
 
 /**
  * Compute the idle background pre-staging percentage for a given `autoCompactPercent`.
- * At the default 70% auto-compaction threshold, staging begins silently at 55% while idle.
+ * At the default 70% auto-compaction threshold, idle-prompt staging begins silently at 55%.
  */
 export function computeBackgroundStagePercent(autoCompactPercent: number): number {
 	if (!Number.isFinite(autoCompactPercent) || autoCompactPercent <= 0) return 0;
 	return Math.max(15, Math.round(autoCompactPercent) - 15);
 }
 
+/**
+ * Compute the earlier background pre-staging percentage used strictly during long local tool
+ * executions (e.g. 2-12 minute `bash` runs where the remote GPU is 100% idle).
+ * At the default 70% auto-compaction threshold, tool-downtime staging begins at 45% and rolls forward.
+ */
+export function computeToolDowntimeStagePercent(autoCompactPercent: number): number {
+	if (!Number.isFinite(autoCompactPercent) || autoCompactPercent <= 0) return 0;
+	return Math.max(15, Math.round(autoCompactPercent) - 25);
+}
+
 export interface BackgroundStageCheckInput extends AutoCompactCheckInput {
 	stageInFlight?: boolean;
+	/** `"idle"` uses `autoCompactPercent - 15` (55% at 70%); `"tool"` uses `- 25` (45% at 70%) during idle GPU tool waits. */
+	mode?: "idle" | "tool";
 }
 
 /**
  * Decide whether PorkiPi should silently pre-summarize older settled turns in the background
- * (e.g., between 55% and 70% context while the user reads or types) so the 70% auto-compaction
- * swaps in nearly instantly (`0-4s`).
+ * (e.g., between 55% and 70% while idle, or from 45% during long local tool waits) so the 70%
+ * auto-compaction swaps in nearly instantly (`0ms`).
  */
 export function shouldTriggerBackgroundStage(input: BackgroundStageCheckInput): boolean {
 	if (input.autoCompactPercent <= 0 || input.stageInFlight) return false;
@@ -158,7 +170,10 @@ export function shouldTriggerBackgroundStage(input: BackgroundStageCheckInput): 
 		input.lastPostCompactPercent !== undefined && Number.isFinite(input.lastPostCompactPercent)
 			? Math.max(input.autoCompactPercent, input.lastPostCompactPercent + 5)
 			: input.autoCompactPercent;
-	const baseStage = computeBackgroundStagePercent(input.autoCompactPercent);
+	const baseStage =
+		input.mode === "tool"
+			? computeToolDowntimeStagePercent(input.autoCompactPercent)
+			: computeBackgroundStagePercent(input.autoCompactPercent);
 	const stageThreshold =
 		input.lastPostCompactPercent !== undefined && Number.isFinite(input.lastPostCompactPercent)
 			? Math.max(baseStage, input.lastPostCompactPercent + 3)
@@ -2379,6 +2394,14 @@ export function resolveRetrievalSyncUrl(baseUrl: string | undefined): string | u
 	const trimmed = baseUrl.replace(/\/+$/, "");
 	if (!trimmed) return undefined;
 	return trimmed.endsWith("/v1") ? `${trimmed}/retrieval/sync` : `${trimmed}/v1/retrieval/sync`;
+}
+
+/** Resolve `<baseUrl>/retrieval/status` (normalizing trailing slashes and `/v1`). */
+export function resolveRetrievalStatusUrl(baseUrl: string | undefined): string | undefined {
+	if (!baseUrl) return undefined;
+	const trimmed = baseUrl.replace(/\/+$/, "");
+	if (!trimmed) return undefined;
+	return trimmed.endsWith("/v1") ? `${trimmed}/retrieval/status` : `${trimmed}/v1/retrieval/status`;
 }
 
 /** Decide whether a repo-relative path should be synced into PGX Tier-2 retrieval index. */

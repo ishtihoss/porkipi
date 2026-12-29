@@ -1255,6 +1255,7 @@ export function prepareCompactionForStaging(
 			for (const msg of resolved.plan.preparation.messagesToSummarize) {
 				extractFileOpsFromMessage(msg, wholeTurnFileOps);
 			}
+			const wholeTurnAnchor = buildRecentBoundaryAnchor(projection, historyEnd);
 			return {
 				baseCompactionId: resolved.plan.baseCompactionId,
 				summarizedEntryIds: resolved.plan.summarizedEntryIds,
@@ -1264,6 +1265,7 @@ export function prepareCompactionForStaging(
 					turnPrefixMessages: [],
 					isSplitTurn: false,
 					fileOps: wholeTurnFileOps,
+					...(wholeTurnAnchor ? { prefixRecentBoundaryAnchor: wholeTurnAnchor } : {}),
 				},
 			};
 		}

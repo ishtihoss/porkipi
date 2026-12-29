@@ -37,7 +37,7 @@ jobs:
         run: npx tsc -p packages/coding-agent/tsconfig.build.json --noEmit
 
       - name: Biome lint & format check (PorkiPi)
-        run: npx biome check packages/coding-agent/src/extensions/porkipi packages/coding-agent/test/porkipi.test.ts
+        run: npx biome check packages/coding-agent/src/extensions/porkipi packages/coding-agent/test/porkipi.test.ts packages/coding-agent/test/porkipi-extension.test.ts
 
   build-and-test:
     name: Build & Test (${{ matrix.os }})
@@ -67,6 +67,7 @@ jobs:
         run: >-
           npx vitest run
           test/porkipi.test.ts
+          test/porkipi-extension.test.ts
           test/interactive-mode-compaction.test.ts
           test/compaction.test.ts
           test/compaction-thinking-model.test.ts

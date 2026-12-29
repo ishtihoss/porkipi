@@ -306,7 +306,10 @@ export default function porkipiExtension(pi: ExtensionAPI) {
 	let updateCheckTimer: ReturnType<typeof setInterval> | undefined;
 	let localUpdateAvailable = false;
 	let remoteUpdateTag: string | undefined;
-	let githubUpdateChecked = false;
+	let githubUpdateInFlight = false;
+	let lastGithubUpdateCheckAt = 0;
+	let githubUpdateEtag: string | undefined;
+	let loggedRemoteUpdateTag: string | undefined;
 	let loggedUpdateNotice = false;
 	let baseSystemPromptSnapshot: string | undefined;
 	let systemPromptOverride: SystemPromptOverride | undefined = loadSavedSystemPromptOverride();
@@ -548,34 +551,64 @@ export default function porkipiExtension(pi: ExtensionAPI) {
 			});
 	};
 
-	const checkGithubReleaseUpdate = (ctx: ExtensionContext) => {
-		if (githubUpdateChecked) return;
-		if (!ctx.hasUI || process.env.VITEST || process.env.PORKIPI_NO_UPDATE_CHECK === "1") return;
-		githubUpdateChecked = true;
+	const GITHUB_UPDATE_CHECK_INTERVAL_MS = 15 * 60_000;
+
+	const isUpdateTimerEnabled = (ctx: ExtensionContext): boolean => {
+		if (!ctx.hasUI) return false;
+		if (process.env.VITEST && process.env.PORKIPI_ENABLE_UPDATE_CHECK_IN_TEST !== "1") return false;
+		return true;
+	};
+
+	const isGithubUpdateCheckEnabled = (ctx: ExtensionContext): boolean =>
+		isUpdateTimerEnabled(ctx) && process.env.PORKIPI_NO_UPDATE_CHECK !== "1";
+
+	const checkGithubReleaseUpdate = (ctx: ExtensionContext, options?: { force?: boolean }) => {
+		if (!isGithubUpdateCheckEnabled(ctx)) return;
+		if (githubUpdateInFlight) return;
+		const now = Date.now();
+		if (
+			!options?.force &&
+			lastGithubUpdateCheckAt > 0 &&
+			now - lastGithubUpdateCheckAt < GITHUB_UPDATE_CHECK_INTERVAL_MS
+		) {
+			return;
+		}
+		githubUpdateInFlight = true;
+		lastGithubUpdateCheckAt = now;
 		const controller = new AbortController();
 		const timeout = setTimeout(() => controller.abort(), 3000);
 		if (typeof timeout.unref === "function") timeout.unref();
+		const headers: Record<string, string> = {
+			Accept: "application/vnd.github+json",
+			"User-Agent": `porkipi/${PORKIPI_VERSION}`,
+		};
+		if (githubUpdateEtag) {
+			headers["If-None-Match"] = githubUpdateEtag;
+		}
 		void fetch(PORKIPI_GITHUB_RELEASES_API, {
 			signal: controller.signal,
-			headers: {
-				Accept: "application/vnd.github+json",
-				"User-Agent": `porkipi/${PORKIPI_VERSION}`,
-			},
+			headers,
 		})
 			.then(async (res) => {
-				if (!res.ok) return;
+				const etag = res.headers?.get?.("etag");
+				if (etag) githubUpdateEtag = etag;
+				if (res.status === 304 || !res.ok) return;
 				const data = (await res.json()) as { tag_name?: unknown };
 				const tag = typeof data?.tag_name === "string" ? data.tag_name.trim() : undefined;
 				if (tag && isNewerSemver(tag, PORKIPI_VERSION)) {
+					const changed = remoteUpdateTag !== tag;
 					remoteUpdateTag = tag;
-					if (!loggedUpdateNotice) {
+					if (changed && loggedRemoteUpdateTag !== tag) {
+						loggedRemoteUpdateTag = tag;
 						loggedUpdateNotice = true;
 						recordWorklog(
 							"SESSION",
-							`New PorkiPi update available: ${tag} (running v${PORKIPI_VERSION}) — pull & run scripts/install-porkipi-release.mjs`,
+							`New PorkiPi update available: ${tag} (running v${PORKIPI_VERSION}) - pull & run scripts/install-porkipi-release.mjs`,
 						);
 					}
-					requestRenderRef?.();
+					if (changed) {
+						requestRenderRef?.();
+					}
 				}
 			})
 			.catch(() => {
@@ -583,16 +616,18 @@ export default function porkipiExtension(pi: ExtensionAPI) {
 			})
 			.finally(() => {
 				clearTimeout(timeout);
+				githubUpdateInFlight = false;
 			});
 	};
 
 	const startUpdateWatch = (ctx: ExtensionContext) => {
 		stopUpdateCheckTimer();
 		checkLocalReleaseUpdate();
-		checkGithubReleaseUpdate(ctx);
-		if (ctx.hasUI && !process.env.VITEST) {
+		checkGithubReleaseUpdate(ctx, { force: true });
+		if (isUpdateTimerEnabled(ctx)) {
 			updateCheckTimer = setInterval(() => {
 				checkLocalReleaseUpdate();
+				checkGithubReleaseUpdate(ctx);
 			}, 60_000);
 			if (typeof updateCheckTimer.unref === "function") updateCheckTimer.unref();
 		}

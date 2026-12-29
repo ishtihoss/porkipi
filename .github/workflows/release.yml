@@ -6,7 +6,7 @@ on:
       - "v*.*.*"
 
 permissions:
-  contents: read
+  contents: write
 
 jobs:
   verify-release-bundle:
@@ -22,6 +22,24 @@ jobs:
           node-version: 22
           cache: npm
 
+      - name: Verify PORKIPI_VERSION matches git tag
+        run: |
+          node -e '
+            const fs = require("node:fs");
+            const tag = (process.env.GITHUB_REF_NAME || "").replace(/^v/, "");
+            const src = fs.readFileSync("packages/coding-agent/src/extensions/porkipi/helpers.ts", "utf8");
+            const match = /export const PORKIPI_VERSION = "([^"]+)"/.exec(src);
+            if (!match) {
+              console.error("Could not find PORKIPI_VERSION in helpers.ts");
+              process.exit(1);
+            }
+            if (match[1] !== tag) {
+              console.error(`Version mismatch: tag=${process.env.GITHUB_REF_NAME} (expected ${tag}) != PORKIPI_VERSION="${match[1]}"`);
+              process.exit(1);
+            }
+            console.log(`Verified PORKIPI_VERSION=${match[1]} matches tag ${process.env.GITHUB_REF_NAME}`);
+          '
+
       - name: Install dependencies
         run: npm ci --ignore-scripts
 
@@ -30,7 +48,7 @@ jobs:
 
       - name: Run PorkiPi test suite
         working-directory: packages/coding-agent
-        run: npx vitest run test/porkipi.test.ts test/interactive-mode-compaction.test.ts
+        run: npx vitest run test/porkipi.test.ts test/porkipi-extension.test.ts test/interactive-mode-compaction.test.ts
 
       - name: Package bundle tarball
         run: |
@@ -46,3 +64,17 @@ jobs:
           name: porkipi-${{ github.ref_name }}-bundle
           path: release-dist/
           retention-days: 30
+
+      - name: Publish GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          TARBALL="release-dist/porkipi-${GITHUB_REF_NAME}-bundle.tar.gz"
+          CHECKSUMS="release-dist/SHA256SUMS.txt"
+          if gh release view "${GITHUB_REF_NAME}" >/dev/null 2>&1; then
+            gh release upload "${GITHUB_REF_NAME}" "${TARBALL}" "${CHECKSUMS}" --clobber
+          else
+            gh release create "${GITHUB_REF_NAME}" "${TARBALL}" "${CHECKSUMS}" \
+              --title "PorkiPi ${GITHUB_REF_NAME}" \
+              --generate-notes
+          fi

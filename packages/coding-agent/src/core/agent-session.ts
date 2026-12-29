@@ -3085,6 +3085,21 @@ export class AgentSession {
 	}
 
 	/**
+	 * Project messages through `this.agent.transformContext` (`context` hooks, hidden tool filters,
+	 * and `before_agent_start` forced system prompt overrides like `~/.pi/agent/porkipi-system-prompt.json`)
+	 * so PGX prefix-forked compaction and post-stage KV pre-warms share a 100% bit-identical token-0..N
+	 * header and transcript prefix with live turns.
+	 */
+	private async _projectMessagesForLiveKv(
+		messages: AgentMessage[] | undefined,
+		signal?: AbortSignal,
+	): Promise<AgentMessage[] | undefined> {
+		if (!messages || messages.length === 0) return messages;
+		if (!this.agent.transformContext) return messages;
+		return await this.agent.transformContext(messages, signal);
+	}
+
+	/**
 	 * Schedule a lightweight idle PGX KV pre-warm (`maxTokens: 1`, `X-PorkiPi-Prewarm: 1`)
 	 * 1,500 ms after background staging completes so the compacted prefix is already parked
 	 * in `mengine`'s RAM `SessionStore` when 70% auto-compaction swaps in.
@@ -3093,6 +3108,7 @@ export class AgentSession {
 		candidate: StagedCompactionCheckpoint,
 		selectedModel: Model<any>,
 		delayMs = 1500,
+		allowDuringToolExecution = false,
 	): void {
 		if (!isPgxPrefixForkModel(selectedModel)) return;
 		if (this._bgPrewarmTimer) {
@@ -3101,7 +3117,7 @@ export class AgentSession {
 		}
 		this._bgPrewarmTimer = setTimeout(() => {
 			this._bgPrewarmTimer = undefined;
-			void this._runPostStagePrewarm(candidate, selectedModel);
+			void this._runPostStagePrewarm(candidate, selectedModel, allowDuringToolExecution);
 		}, delayMs);
 		if (typeof this._bgPrewarmTimer.unref === "function") {
 			this._bgPrewarmTimer.unref();
@@ -3111,10 +3127,11 @@ export class AgentSession {
 	private async _runPostStagePrewarm(
 		candidate: StagedCompactionCheckpoint,
 		selectedModel: Model<any>,
+		allowDuringToolExecution = false,
 	): Promise<boolean> {
 		if (
 			this._stagedCompaction !== candidate ||
-			!this.isIdle ||
+			(!this.isIdle && !allowDuringToolExecution) ||
 			this.pendingMessageCount > 0 ||
 			this._promptPreflightCount > 0 ||
 			this.isCompacting ||
@@ -3125,17 +3142,19 @@ export class AgentSession {
 		}
 		if (!isPgxPrefixForkModel(selectedModel)) return false;
 
-		const prewarmMessages = buildPostStagePrewarmMessages(this.sessionManager.getBranch(), candidate);
-		if (!prewarmMessages || prewarmMessages.length < 2) return false;
+		const rawPrewarmMessages = buildPostStagePrewarmMessages(this.sessionManager.getBranch(), candidate);
+		if (!rawPrewarmMessages || rawPrewarmMessages.length < 2) return false;
 
 		const abortController = new AbortController();
 		this._bgPrewarmAbortController = abortController;
 		try {
+			const prewarmMessages = await this._projectMessagesForLiveKv(rawPrewarmMessages, abortController.signal);
+			if (!prewarmMessages || prewarmMessages.length < 2) return false;
 			const request = await this._getSummarizationRequestAuth(selectedModel, abortController.signal);
 			if (
 				abortController.signal.aborted ||
 				this._stagedCompaction !== candidate ||
-				!this.isIdle ||
+				(!this.isIdle && !allowDuringToolExecution) ||
 				this.pendingMessageCount > 0 ||
 				this.isCompacting ||
 				!isPgxPrefixForkModel(request.model)
@@ -3181,14 +3200,15 @@ export class AgentSession {
 
 	/**
 	 * Silently pre-summarize settled older turns in the background while the session is idle
-	 * (e.g., at 55% context while the user reads or types). Never mutates `sessionManager` or locks UI,
-	 * and aborts immediately (`< 1 ms`) if the user presses Enter or starts any operation.
+	 * (or while a long local tool command is executing and PGX is idle). Never mutates `sessionManager`
+	 * or locks UI, and aborts immediately (`< 1 ms`) on user input or the next LLM provider request.
 	 *
 	 * @returns `true` if a new or updated background checkpoint was staged, `false` if skipped or aborted.
 	 */
-	async stageBackgroundCompaction(): Promise<boolean> {
+	async stageBackgroundCompaction(options?: { allowDuringToolExecution?: boolean }): Promise<boolean> {
+		const allowDuringToolExecution = options?.allowDuringToolExecution === true;
 		if (
-			!this.isIdle ||
+			(!this.isIdle && !allowDuringToolExecution) ||
 			this.pendingMessageCount > 0 ||
 			this._promptPreflightCount > 0 ||
 			this.isCompacting ||
@@ -3210,12 +3230,23 @@ export class AgentSession {
 		const abortController = new AbortController();
 		this._bgCompactionAbortController = abortController;
 		try {
+			const projectedFork = await this._projectMessagesForLiveKv(
+				plan.preparation.prefixForkMessages,
+				abortController.signal,
+			);
+			const alignedPreparation: CompactionPreparation = projectedFork
+				? { ...plan.preparation, prefixForkMessages: projectedFork }
+				: plan.preparation;
 			const request = await this._getSummarizationRequestAuth(model, abortController.signal);
-			if (abortController.signal.aborted || !this.isIdle || this.pendingMessageCount > 0) {
+			if (
+				abortController.signal.aborted ||
+				(!this.isIdle && !allowDuringToolExecution) ||
+				this.pendingMessageCount > 0
+			) {
 				return false;
 			}
 			const result = await compact(
-				plan.preparation,
+				alignedPreparation,
 				request.model,
 				request.apiKey,
 				request.headers,
@@ -3229,7 +3260,12 @@ export class AgentSession {
 				undefined,
 				this.thinkingLevel,
 			);
-			if (abortController.signal.aborted || !this.isIdle || this.pendingMessageCount > 0 || this.isCompacting) {
+			if (
+				abortController.signal.aborted ||
+				(!this.isIdle && !allowDuringToolExecution) ||
+				this.pendingMessageCount > 0 ||
+				this.isCompacting
+			) {
 				return false;
 			}
 			const candidate = buildStagedCompactionCheckpoint(plan, result);
@@ -3240,7 +3276,12 @@ export class AgentSession {
 			}
 			this._stagedCompaction = candidate;
 			this._stagedPrewarmed = false;
-			this._schedulePostStagePrewarm(candidate, request.model);
+			this._schedulePostStagePrewarm(
+				candidate,
+				request.model,
+				allowDuringToolExecution ? 350 : 1500,
+				allowDuringToolExecution,
+			);
 			return true;
 		} catch {
 			// Background staging is purely opportunistic: aborts and transient errors stay completely silent.
@@ -3400,6 +3441,11 @@ export class AgentSession {
 				}
 				return rawStream;
 			};
+		}
+
+		const projectedFork = await this._projectMessagesForLiveKv(effectivePreparation.prefixForkMessages, signal);
+		if (projectedFork) {
+			effectivePreparation = { ...effectivePreparation, prefixForkMessages: projectedFork };
 		}
 
 		const result = await compact(
@@ -4164,7 +4210,7 @@ export class AgentSession {
 						}
 					})();
 				},
-				stageBackgroundCompaction: () => this.stageBackgroundCompaction(),
+				stageBackgroundCompaction: (options) => this.stageBackgroundCompaction(options),
 				abortBackgroundCompaction: () => this.abortBackgroundCompaction(),
 				getStagedCompactionStatus: () => this.getStagedCompactionStatus(),
 				getSystemPrompt: () => this.systemPrompt,

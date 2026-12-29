@@ -14,6 +14,8 @@ import { readdir, readFile, realpath, stat } from "node:fs/promises";
 import { homedir } from "node:os";
 import { dirname, join } from "node:path";
 import type { ThinkingLevel } from "@earendil-works/pi-agent-core";
+import { getCurrentSystemMessage, getSystemMessageText } from "@earendil-works/pi-ai";
+import type { SystemMessage } from "@earendil-works/pi-ai/compat";
 import {
 	type AutocompleteItem,
 	type Component,
@@ -1728,6 +1730,26 @@ export default function porkipiExtension(pi: ExtensionAPI) {
 		};
 	});
 
+	pi.on("context", (event) => {
+		if (!systemPromptOverride) return undefined;
+		const current = getCurrentSystemMessage(event.messages);
+		if (!current) return undefined;
+		const baseText = baseSystemPromptSnapshot ?? getSystemMessageText(current);
+		const forced = applySystemPromptOverride(baseText, systemPromptOverride);
+		if (getSystemMessageText(current) === forced && event.messages[0]?.role === "system") {
+			return undefined;
+		}
+		const head: SystemMessage = {
+			role: "system",
+			content: forced,
+			...(current.toolsAdded ? { toolsAdded: current.toolsAdded } : {}),
+			timestamp: current.timestamp ?? Date.now(),
+		};
+		return {
+			messages: [head, ...event.messages.filter((m) => m.role !== "system")],
+		};
+	});
+
 	pi.on("model_select", (_event, ctx) => {
 		activeCtx = ctx;
 		telemetry.pendingTimings = undefined;
@@ -2344,6 +2366,68 @@ export default function porkipiExtension(pi: ExtensionAPI) {
 		mountToolWidget(ctx);
 		if (event.toolName === "bash") {
 			startToolProbeTimer();
+		}
+		// Opportunistically pre-stage & pre-warm 70% compaction on idle PGX cycles while local tools
+		// (e.g. 15-90s bash test/build/deploy commands) execute on Mac during multi-turn loops.
+		if (
+			config.autoCompactPercent > 0 &&
+			ctx.stageBackgroundCompaction &&
+			(!ctx.model?.cost || (ctx.model.cost.input === 0 && ctx.model.cost.output === 0)) &&
+			!autoCompactInFlight &&
+			!pendingMidTaskAutoCompact &&
+			!ctx.hasPendingMessages()
+		) {
+			const usage = ctx.getContextUsage();
+			const ctxWindow = usage?.contextWindow ?? ctx.model?.contextWindow ?? 0;
+			const stageStatus = ctx.getStagedCompactionStatus?.();
+			if (
+				!stageStatus?.staged &&
+				!stageStatus?.inFlight &&
+				shouldTriggerBackgroundStage({
+					autoCompactPercent: config.autoCompactPercent,
+					contextPercent: usage?.percent,
+					contextTokens: usage?.tokens,
+					contextWindow: ctxWindow,
+					sawCompletedAssistantTurn: true,
+					isIdle: true,
+					hasPendingMessages: false,
+					inFlight: autoCompactInFlight,
+					stageInFlight: false,
+					lastPostCompactPercent,
+				})
+			) {
+				if (bgStageDebounceTimer) {
+					clearTimeout(bgStageDebounceTimer);
+				}
+				const stagePctTarget = computeBackgroundStagePercent(config.autoCompactPercent);
+				const pctNow = usage?.percent ?? (ctxWindow > 0 ? ((usage?.tokens ?? 0) / ctxWindow) * 100 : 0);
+				bgStageDebounceTimer = setTimeout(() => {
+					bgStageDebounceTimer = undefined;
+					if (
+						activeTools.size === 0 ||
+						telemetry.phase !== "tool" ||
+						autoCompactInFlight ||
+						pendingMidTaskAutoCompact ||
+						ctx.hasPendingMessages()
+					) {
+						return;
+					}
+					const t0 = Date.now();
+					void ctx
+						.stageBackgroundCompaction?.({ allowDuringToolExecution: true })
+						.then((stagedOk) => {
+							if (!stagedOk) return;
+							const elapsed = Date.now() - t0;
+							const status = ctx.getStagedCompactionStatus?.();
+							recordWorklog(
+								"COMPACT",
+								`[STAGE] Silently pre-staged ${status?.summarizedEntries ?? 0} older entries during ${event.toolName} execution at ${pctNow.toFixed(0)}% (≥${stagePctTarget}% stage target) in ${formatDurationCompact(elapsed)} — ${config.autoCompactPercent}% auto-compact ready for instant swap`,
+							);
+							requestRenderRef?.();
+						})
+						.catch(() => {});
+				}, 1200);
+			}
 		}
 		startTickTimer(ctx);
 		requestRenderRef?.();

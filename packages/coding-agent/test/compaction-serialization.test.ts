@@ -796,10 +796,13 @@ describe("Idle background compaction staging & instant swap", () => {
 		expect(pgxCall.ctx.messages.length).toBeGreaterThan(2);
 		expect(pgxCall.opts.toolChoice).toBe("none");
 		expect(pgxCall.opts.temperature).toBe(0);
-		expect(pgxCall.opts.maxTokens).toBe(16384);
+		expect(pgxCall.opts.maxTokens).toBe(2048);
 		expect(pgxCall.opts.reasoning).toBeUndefined();
 		expect(pgxCall.opts.headers["X-PorkiPi-Compaction-Fork"]).toBe("1");
 		expect(pgxCall.opts.headers["X-PorkiPi-Session-Effort"]).toBe("xhigh");
+		// Full-live-prefix fork includes all 6 turns (1 + 12 + 1 = 14 messages) + recentBoundaryAnchor
+		expect(pgxCall.ctx.messages).toHaveLength(14);
+		expect(pgxCall.ctx.messages[13].content[0].text).toContain("Recent-tail cut boundary:");
 
 		// 2. Cloud model -> falls back to standalone serialized summarization context (no fork headers)
 		const cloudModel: Model<"openai-completions"> = {
@@ -953,6 +956,114 @@ describe("Idle background compaction staging & instant swap", () => {
 			session.abortBackgroundCompaction();
 			expect(sawPrewarmAbort).toBe(true);
 			expect(session.getStagedCompactionStatus().prewarmInFlight).toBe(false);
+
+			session.dispose();
+		} finally {
+			rmSync(tempDir, { recursive: true, force: true });
+		}
+	});
+
+	it("projects forced transformContext systemPrompt identically onto compaction forks and post-stage pre-warms", async () => {
+		const tempDir = join(tmpdir(), `pi-forced-sys-${Date.now()}`);
+		mkdirSync(tempDir, { recursive: true });
+		try {
+			const sm = SessionManager.inMemory();
+			// Transcript stores stock built-in system prompt, while live turns apply forced custom prompt via transformContext
+			sm.appendMessage({
+				role: "system",
+				content: "You are a coding assistant running inside pi, a coding agent harness.",
+				toolsAdded: [
+					{
+						name: "bash",
+						description: "Execute bash",
+						parameters: { type: "object", properties: { command: { type: "string" } } } as any,
+					},
+				],
+				timestamp: 900,
+			});
+			populateSession(sm, 6, 8000);
+
+			const settingsManager = SettingsManager.inMemory({
+				compaction: { enabled: false, reserveTokens: 16384, keepRecentTokens: 8000 },
+			});
+			const authStorage = AuthStorage.create(join(tempDir, "auth.json"));
+			await authStorage.modify("pgx", async () => ({ type: "api_key", key: "test-key" }));
+			const modelRegistry = await createModelRegistry(authStorage, tempDir);
+
+			const seenSystemHeaders: Array<{ kind: string; content: string; toolsCount: number }> = [];
+			const customStreamFn = (_model: Model<any>, ctx: any, opts: any) => {
+				const kind =
+					opts?.headers?.["X-PorkiPi-Prewarm"] === "1"
+						? "prewarm"
+						: opts?.headers?.["X-PorkiPi-Compaction-Fork"] === "1"
+							? "fork"
+							: "live";
+				const sys = ctx.messages[0];
+				seenSystemHeaders.push({
+					kind,
+					content: typeof sys?.content === "string" ? sys.content : JSON.stringify(sys?.content),
+					toolsCount: sys?.toolsAdded?.length ?? 0,
+				});
+				const stream = createAssistantMessageEventStream();
+				queueMicrotask(() => {
+					stream.push({
+						type: "done",
+						reason: "stop",
+						message: {
+							role: "assistant",
+							content: [{ type: "text", text: "## Goal\nAligned summary" }],
+							api: "openai-completions",
+							provider: "pgx",
+							model: pgxModel.id,
+							usage: zeroUsage,
+							stopReason: "stop",
+							timestamp: Date.now(),
+						},
+					});
+				});
+				return stream;
+			};
+
+			const forcedPrompt =
+				"You are a direct, technical coding assistant operating in the user's current working directory.";
+			const agent = new Agent({
+				streamFn: customStreamFn as any,
+				transformContext: async (messages) => {
+					const sys = messages.find((m) => m.role === "system") as any;
+					return [
+						{
+							role: "system",
+							content: forcedPrompt,
+							...(sys?.toolsAdded ? { toolsAdded: sys.toolsAdded } : {}),
+							timestamp: sys?.timestamp ?? 900,
+						},
+						...messages.filter((m) => m.role !== "system"),
+					];
+				},
+				initialState: {
+					model: pgxModel,
+					thinkingLevel: "xhigh",
+					systemPrompt: forcedPrompt,
+					tools: [],
+				},
+			});
+
+			const session = new AgentSession({
+				agent,
+				cwd: tempDir,
+				sessionManager: sm,
+				settingsManager,
+				modelRuntime: getModelRuntime(modelRegistry),
+				resourceLoader: createTestResourceLoader(),
+			});
+
+			expect(await session.stageBackgroundCompaction({ allowDuringToolExecution: true })).toBe(true);
+			await new Promise((r) => setTimeout(r, 600));
+			expect(session.getStagedCompactionStatus().prewarmed).toBe(true);
+			expect(seenSystemHeaders).toEqual([
+				{ kind: "fork", content: forcedPrompt, toolsCount: 1 },
+				{ kind: "prewarm", content: forcedPrompt, toolsCount: 1 },
+			]);
 
 			session.dispose();
 		} finally {

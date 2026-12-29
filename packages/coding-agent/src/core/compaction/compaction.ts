@@ -541,42 +541,40 @@ Use this EXACT format:
 
 Keep each section concise. Preserve exact file paths, function names, and error messages.`;
 
-const UPDATE_SUMMARIZATION_INSTRUCTIONS = `Update the existing structured summary with new information. RULES:
-- PRESERVE all existing information from the previous summary
-- ADD new progress, decisions, and context from the new messages
-- UPDATE the Progress section: move items from "In Progress" to "Done" when completed
-- UPDATE "Next Steps" based on what was accomplished
-- PRESERVE exact file paths, function names, and error messages
-- If something is no longer relevant, you may remove it
+const UPDATE_SUMMARIZATION_INSTRUCTIONS = `Distill and consolidate the existing summary and the new messages into ONE compact, high-signal checkpoint (~250-450 words total across all sections — NEVER copy-paste verbose historical logs verbatim or let the summary snowball across compactions). RULES:
+- STRICTLY PRESERVE active goals, constraints/preferences, exact file:line locations, numeric/port/host/account/credential facts, hex/error sentinels, confirmed root causes, and explicitly rejected designs
+- CONSOLIDATE completed sub-steps under "### Done" into crisp 1-line outcome bullets (1-4 bullets total)
+- PRUNE superseded hypotheses, obsolete debug output, and intermediate dead-ends
+- UPDATE "In Progress", "Blocked", and "Next Steps" to reflect the latest ground truth
 
 Use this EXACT format:
 
 ## Goal
-[Preserve existing goals, add new ones if the task expanded]
+[Active goal(s) in 1-3 crisp lines]
 
 ## Constraints & Preferences
-- [Preserve existing, add new ones discovered]
+- [Active constraints, preferences, and hard invariants]
 
 ## Progress
 ### Done
-- [x] [Include previously done items AND newly completed items]
+- [x] [Consolidated completed milestones with key file paths / outcomes]
 
 ### In Progress
-- [ ] [Current work - update based on progress]
+- [ ] [Active work right now]
 
 ### Blocked
-- [Current blockers - remove if resolved]
+- [Active blockers only, or "(none)"]
 
 ## Key Decisions
-- **[Decision]**: [Brief rationale] (preserve all previous, add new)
+- **[Decision]**: [1-line rationale, including explicitly rejected designs]
 
 ## Next Steps
-1. [Update based on current state]
+1. [Immediate next action(s)]
 
 ## Critical Context
-- [Preserve important context, add new if needed]
+- [Exact file:line paths, ports/hosts/accounts, sentinels, and root-cause facts needed to continue]
 
-Keep each section concise. Preserve exact file paths, function names, and error messages.`;
+Keep every section tight and high-signal. Preserve exact file paths, function names, and error messages.`;
 
 const UPDATE_SUMMARIZATION_PROMPT = `The messages above are NEW conversation messages to incorporate into the existing summary provided in <previous-summary> tags.
 
@@ -654,12 +652,14 @@ export function resolveSessionEffortHeader(model: Model<any>, sessionThinkingLev
 }
 
 export interface PrefixForkOptions {
-	/** Exact projected session prefix up through the compaction cut point, starting with SystemMessage. */
+	/** Exact live projected session prefix, starting with SystemMessage (100% live GPU KV alignment). */
 	messages: AgentMessage[];
 	/** Live session thinking level so PGX preserves token-0..N system-header KV alignment. */
 	sessionThinkingLevel?: ThinkingLevel;
 	/** True when `messages` already contains the previous compaction summary message at the head. */
 	includesPreviousSummary?: boolean;
+	/** Snippet identifying the first kept recent-tail message so the checkpoint focuses prior to it. */
+	recentBoundaryAnchor?: string;
 }
 
 function createSummarizationOptions(
@@ -796,8 +796,7 @@ export async function generateSummaryWithUsage(
 		isPgxPrefixForkModel(model) &&
 		prefixFork !== undefined &&
 		prefixFork.messages.length > 0 &&
-		getCurrentSystemMessage(prefixFork.messages) !== undefined &&
-		(!previousSummary || prefixFork.includesPreviousSummary === true);
+		getCurrentSystemMessage(prefixFork.messages) !== undefined;
 
 	let requestContext: TranscriptContext;
 	let requestHeaders = headers;
@@ -805,13 +804,18 @@ export async function generateSummaryWithUsage(
 
 	if (canUsePrefixFork && prefixFork) {
 		let forkInstructions = previousSummary
-			? `The conversation above already begins with the previous checkpoint summary, followed by new messages to incorporate.\n\n${UPDATE_SUMMARIZATION_INSTRUCTIONS}`
+			? prefixFork.includesPreviousSummary
+				? `The conversation above already begins with the previous checkpoint summary, followed by new messages to incorporate.\n\n${UPDATE_SUMMARIZATION_INSTRUCTIONS}`
+				: `<previous-summary>\n${previousSummary}\n</previous-summary>\n\n${UPDATE_SUMMARIZATION_INSTRUCTIONS}`
 			: SUMMARIZATION_PROMPT;
+		if (prefixFork.recentBoundaryAnchor) {
+			forkInstructions += `\n\nRecent-tail cut boundary: messages starting from ${prefixFork.recentBoundaryAnchor} remain verbatim in context after compaction, so focus your checkpoint on the goals, constraints, findings, file:line paths, root causes, and completed work established up to that boundary without duplicating the verbatim recent tail.`;
+		}
 		if (customInstructions) {
 			forkInstructions = `${forkInstructions}\n\nAdditional focus: ${customInstructions}`;
 		}
 		const conciseBudgetDirective =
-			"Keep the entire checkpoint tight and high-signal (~150-240 words total across all sections; 1-3 crisp bullets per section, or '(none)' if empty). Always preserve exact file:line locations, numeric/port/memory constraints, hex/error sentinels, confirmed root causes, and explicitly rejected designs.";
+			"Keep the entire checkpoint tight and high-signal (~200-400 words total across all sections; 1-4 crisp bullets per section, or '(none)' if empty — NEVER dump raw logs or exceed 1,200 words). Always preserve exact file:line locations, numeric/port/host/account/memory constraints, hex/error sentinels, confirmed root causes, and explicitly rejected designs.";
 		const forkPromptText = `[COMPACTION CHECKPOINT REQUEST — DO NOT CONTINUE THE CONVERSATION OR CALL TOOLS]\n\n${SUMMARIZATION_SYSTEM_PROMPT}\n\n${forkInstructions}\n\n${conciseBudgetDirective}`;
 		const prefixLlmMessages = convertToLlm(prefixFork.messages);
 		requestContext = normalizeContext({
@@ -862,6 +866,9 @@ export async function generateSummaryWithUsage(
 	);
 	if (forceNoTools) {
 		completionOptions.toolChoice = "none";
+		// Bound prefix-forked checkpoint output to 2048 tokens (~3x a 400-word checkpoint) so iterative
+		// compactions stay < 15s and can never enter multi-minute greedy repetition / snowball loops.
+		completionOptions.maxTokens = 2048;
 	}
 
 	const response = await completeSummarization(model, requestContext, completionOptions, streamFn, retry, callbacks);
@@ -899,21 +906,54 @@ export interface CompactionPreparation {
 	fileOps: FileOperations;
 	/** Compaction settions from settings.jsonl	*/
 	settings: CompactionSettings;
-	/** Exact live-aligned projected messages [System, ...historyEnd] for PGX KV-prefix-forked compaction. */
+	/** Exact live-aligned projected messages [System, ...liveEnd] for PGX 100%-KV-hit prefix-forked compaction. */
 	prefixForkMessages?: AgentMessage[];
 	/** True when `prefixForkMessages` already contains the previous compaction summary message. */
 	prefixIncludesPreviousSummary?: boolean;
+	/** Crisp snippet anchoring `firstKeptEntry` when `prefixForkMessages` spans the full live transcript. */
+	prefixRecentBoundaryAnchor?: string;
 }
 
-function buildPrefixForkMessages(projection: SessionProjection, historyEnd: number): AgentMessage[] | undefined {
+function buildRecentBoundaryAnchor(projection: SessionProjection, cutEntryIndex: number): string | undefined {
+	if (cutEntryIndex <= 0 || cutEntryIndex >= projection.entries.length) return undefined;
+	for (let idx = cutEntryIndex; idx < Math.min(projection.entries.length, cutEntryIndex + 4); idx++) {
+		for (const msg of projection.entries[idx]?.messages ?? []) {
+			if (msg.role === "system") continue;
+			const raw =
+				typeof (msg as { content?: unknown }).content === "string"
+					? ((msg as { content: string }).content ?? "")
+					: Array.isArray((msg as { content?: unknown }).content)
+						? ((msg as { content: Array<{ type?: string; text?: string }> }).content
+								.filter((b) => b?.type === "text" && typeof b.text === "string")
+								.map((b) => b.text)
+								.join(" ") ?? "")
+						: "";
+			const cleaned = raw.replace(/\s+/g, " ").trim();
+			if (cleaned.length > 0) {
+				const snippet = cleaned.length > 96 ? `${cleaned.slice(0, 96)}...` : cleaned;
+				return `[${msg.role}: "${snippet}"]`;
+			}
+		}
+	}
+	return undefined;
+}
+
+/**
+ * Build the full live projected transcript (`[System, ...allLiveMessages]`) for PGX KV-prefix-forked
+ * compaction. Forking from the live transcript tail (`0..end`) instead of slicing `keepRecentTokens`
+ * (~20k tokens) back guarantees a ~100% in-VRAM KV cache hit (`~0.2s` prefill) even after 40+ tool
+ * turns or a disk `.mekv` reload where no intermediate `cutIndex` snapshot exists within the 2048-token
+ * SWA ring rewind window.
+ */
+function buildPrefixForkMessages(projection: SessionProjection, _cutEntryIndex?: number): AgentMessage[] | undefined {
 	const currentSystem = getCurrentSystemMessage(projection.messages);
 	if (!currentSystem) return undefined;
-	const rawPrefix = projection.entries.slice(0, historyEnd).flatMap((entry) => entry.messages);
-	if (rawPrefix.length === 0) return undefined;
-	if (getCurrentSystemMessage(rawPrefix) !== currentSystem) {
-		return [currentSystem, ...rawPrefix.filter((m) => m.role !== "system")];
+	const fullLive = projection.entries.flatMap((entry) => entry.messages);
+	if (fullLive.length === 0) return undefined;
+	if (getCurrentSystemMessage(fullLive) !== currentSystem) {
+		return [currentSystem, ...fullLive.filter((m) => m.role !== "system")];
 	}
-	return rawPrefix;
+	return fullLive;
 }
 
 function isProjectedTurnStart(entry: ProjectedSessionEntry): boolean {
@@ -1101,7 +1141,8 @@ export function prepareCompaction(
 		}
 	}
 
-	const prefixForkMessages = buildPrefixForkMessages(projection, historyEnd);
+	const prefixForkMessages = buildPrefixForkMessages(projection, cutPoint.firstKeptEntryIndex);
+	const prefixRecentBoundaryAnchor = buildRecentBoundaryAnchor(projection, cutPoint.firstKeptEntryIndex);
 
 	return {
 		firstKeptEntryId,
@@ -1112,7 +1153,13 @@ export function prepareCompaction(
 		previousSummary,
 		fileOps,
 		settings,
-		...(prefixForkMessages ? { prefixForkMessages, prefixIncludesPreviousSummary: prevCompactionIndex >= 0 } : {}),
+		...(prefixForkMessages
+			? {
+					prefixForkMessages,
+					prefixIncludesPreviousSummary: prevCompactionIndex >= 0,
+					...(prefixRecentBoundaryAnchor ? { prefixRecentBoundaryAnchor } : {}),
+				}
+			: {}),
 	};
 }
 
@@ -1261,6 +1308,7 @@ export function prepareCompactionForStaging(
 	const summarizedEntryIds = projectedEntries.slice(boundaryStart, stageCutIndex).map((e) => e.sourceEntry.id);
 	const fileOps = extractFileOperations(messagesToSummarize, sourceEntries, prevCompactionIndex);
 	const prefixForkMessages = buildPrefixForkMessages(projection, stageCutIndex);
+	const prefixRecentBoundaryAnchor = buildRecentBoundaryAnchor(projection, stageCutIndex);
 
 	return {
 		baseCompactionId,
@@ -1274,7 +1322,13 @@ export function prepareCompactionForStaging(
 			previousSummary,
 			fileOps,
 			settings,
-			...(prefixForkMessages ? { prefixForkMessages, prefixIncludesPreviousSummary: prevCompactionIndex >= 0 } : {}),
+			...(prefixForkMessages
+				? {
+						prefixForkMessages,
+						prefixIncludesPreviousSummary: prevCompactionIndex >= 0,
+						...(prefixRecentBoundaryAnchor ? { prefixRecentBoundaryAnchor } : {}),
+					}
+				: {}),
 		},
 	};
 }
@@ -1387,6 +1441,8 @@ export function resolveCompactionWithStage(
 	const summarizedEntryIds = projectedEntries
 		.slice(boundaryStart, Math.max(stagedCutIdx, historyEnd))
 		.map((e) => e.sourceEntry.id);
+	const deltaPrefixForkMessages = buildPrefixForkMessages(projection, freshCut.firstKeptEntryIndex);
+	const deltaBoundaryAnchor = buildRecentBoundaryAnchor(projection, freshCut.firstKeptEntryIndex);
 
 	return {
 		kind: "delta",
@@ -1402,6 +1458,13 @@ export function resolveCompactionWithStage(
 				previousSummary: staged.rawSummary,
 				fileOps: mergedFileOps,
 				settings,
+				...(deltaPrefixForkMessages
+					? {
+							prefixForkMessages: deltaPrefixForkMessages,
+							prefixIncludesPreviousSummary: false,
+							...(deltaBoundaryAnchor ? { prefixRecentBoundaryAnchor: deltaBoundaryAnchor } : {}),
+						}
+					: {}),
 			},
 		},
 	};
@@ -1510,6 +1573,7 @@ export async function compact(
 		fileOps,
 		prefixForkMessages,
 		prefixIncludesPreviousSummary,
+		prefixRecentBoundaryAnchor,
 	} = preparation;
 
 	const prefixFork: PrefixForkOptions | undefined =
@@ -1518,14 +1582,20 @@ export async function compact(
 					messages: prefixForkMessages,
 					sessionThinkingLevel,
 					includesPreviousSummary: prefixIncludesPreviousSummary,
+					recentBoundaryAnchor: prefixRecentBoundaryAnchor,
 				}
 			: undefined;
+
+	const useSinglePassPrefixFork =
+		prefixFork !== undefined &&
+		isPgxPrefixForkModel(model) &&
+		getCurrentSystemMessage(prefixFork.messages) !== undefined;
 
 	// Generate summaries and merge into one
 	let summary: string;
 	let summaryUsage: Usage;
 
-	if (isSplitTurn && turnPrefixMessages.length > 0) {
+	if (!useSinglePassPrefixFork && isSplitTurn && turnPrefixMessages.length > 0) {
 		let historyText = previousSummary ?? "No prior history.";
 		let historyUsage: Usage | undefined;
 		if (messagesToSummarize.length > 0) {

@@ -7,7 +7,7 @@ import type { ThinkingLevel } from "@earendil-works/pi-agent-core";
 
 export type WatchdogMode = "warn" | "auto" | "off";
 
-export const PORKIPI_VERSION = "0.1.3";
+export const PORKIPI_VERSION = "0.1.4";
 export const PORKIPI_GITHUB_RELEASES_API = "https://api.github.com/repos/ishtihoss/porkipi/releases/latest";
 
 /**

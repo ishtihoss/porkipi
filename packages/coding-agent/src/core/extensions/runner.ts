@@ -382,7 +382,8 @@ export class ExtensionRunner {
 	private hasPendingMessagesFn: () => boolean = () => false;
 	private getContextUsageFn: () => ContextUsage | undefined = () => undefined;
 	private compactFn: (options?: CompactOptions) => void = () => {};
-	private stageBackgroundCompactionFn: () => Promise<boolean> = async () => false;
+	private stageBackgroundCompactionFn: (options?: { allowDuringToolExecution?: boolean }) => Promise<boolean> =
+		async () => false;
 	private abortBackgroundCompactionFn: () => void = () => {};
 	private getStagedCompactionStatusFn: () => {
 		staged: boolean;
@@ -981,9 +982,9 @@ export class ExtensionRunner {
 				runner.assertActive();
 				runner.compactFn(options);
 			},
-			stageBackgroundCompaction: () => {
+			stageBackgroundCompaction: (options) => {
 				runner.assertActive();
-				return runner.stageBackgroundCompactionFn();
+				return runner.stageBackgroundCompactionFn(options);
 			},
 			abortBackgroundCompaction: () => {
 				try {

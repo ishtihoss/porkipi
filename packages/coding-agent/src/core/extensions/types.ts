@@ -401,8 +401,8 @@ export interface ExtensionContext {
 	getContextUsage(): ContextUsage | undefined;
 	/** Trigger compaction without awaiting completion. */
 	compact(options?: CompactOptions): void;
-	/** Silently pre-stage older turns in the background while idle (aborts immediately on user input). */
-	stageBackgroundCompaction?(): Promise<boolean>;
+	/** Silently pre-stage older turns in the background while idle or during long local tool executions. */
+	stageBackgroundCompaction?(options?: { allowDuringToolExecution?: boolean }): Promise<boolean>;
 	/** Immediately abort any in-flight background compaction staging without discarding completed stages. */
 	abortBackgroundCompaction?(): void;
 	/** Inspect current background compaction staging status. */
@@ -2327,7 +2327,7 @@ export interface ExtensionContextActions {
 	shutdown: () => void;
 	getContextUsage: () => ContextUsage | undefined;
 	compact: (options?: CompactOptions) => void;
-	stageBackgroundCompaction?: () => Promise<boolean>;
+	stageBackgroundCompaction?: (options?: { allowDuringToolExecution?: boolean }) => Promise<boolean>;
 	abortBackgroundCompaction?: () => void;
 	getStagedCompactionStatus?: () => StagedCompactionStatus;
 	getSystemPrompt: () => string;

@@ -483,6 +483,7 @@ export class AgentSession {
 	private _autoCompactionAbortController: AbortController | undefined = undefined;
 	private _bgCompactionAbortController: AbortController | undefined = undefined;
 	private _bgPrewarmTimer: ReturnType<typeof setTimeout> | undefined = undefined;
+	private _bgPrewarmTimerKind: "post_stage" | "live" | undefined = undefined;
 	private _bgPrewarmTimerResolve: ((ok: boolean) => void) | undefined = undefined;
 	private _bgPrewarmAbortController: AbortController | undefined = undefined;
 	private _stagedCompaction: StagedCompactionCheckpoint | undefined = undefined;
@@ -2638,7 +2639,7 @@ export class AgentSession {
 		message: Pick<CustomMessage<T>, "customType" | "content" | "display" | "details">,
 		options?: { triggerTurn?: boolean; deliverAs?: "steer" | "followUp" | "nextTurn" },
 	): Promise<void> {
-		this.abortBackgroundCompaction();
+		this.abortBackgroundCompaction("turn_start");
 		const appMessage = {
 			role: "custom" as const,
 			customType: message.customType,
@@ -3052,11 +3053,15 @@ export class AgentSession {
 	// Compaction
 	// =========================================================================
 
+	// Single-worker pre-warm timer invariant: PGX processes one pre-warm stream at a time, so only one
+	// delayed pre-warm timer is armed at once. Post-stage compacted-branch pre-warms take priority over
+	// opportunistic live-prefix pre-warms (`prewarmLivePrefix` yields if a `post_stage` timer is armed).
 	private _cancelPendingPrewarmTimer(): void {
 		if (this._bgPrewarmTimer) {
 			clearTimeout(this._bgPrewarmTimer);
 			this._bgPrewarmTimer = undefined;
 		}
+		this._bgPrewarmTimerKind = undefined;
 		if (this._bgPrewarmTimerResolve) {
 			const resolve = this._bgPrewarmTimerResolve;
 			this._bgPrewarmTimerResolve = undefined;
@@ -3197,8 +3202,10 @@ export class AgentSession {
 	): void {
 		if (!isPgxPrefixForkModel(selectedModel)) return;
 		this._cancelPendingPrewarmTimer();
+		this._bgPrewarmTimerKind = "post_stage";
 		this._bgPrewarmTimer = setTimeout(() => {
 			this._bgPrewarmTimer = undefined;
+			this._bgPrewarmTimerKind = undefined;
 			void this._runPostStagePrewarm(candidate, selectedModel, allowDuringToolExecution);
 		}, delayMs);
 		if (typeof this._bgPrewarmTimer.unref === "function") {
@@ -3216,13 +3223,18 @@ export class AgentSession {
 		if (!selectedModel || !isPgxPrefixForkModel(selectedModel)) {
 			return Promise.resolve(false);
 		}
+		if (this._bgPrewarmTimer && this._bgPrewarmTimerKind === "post_stage") {
+			return Promise.resolve(false);
+		}
 		const source = options?.source ?? "session_resume";
 		const delayMs = Math.max(0, options?.delayMs ?? 650);
 		this._cancelPendingPrewarmTimer();
+		this._bgPrewarmTimerKind = "live";
 		return new Promise<boolean>((resolve) => {
 			this._bgPrewarmTimerResolve = resolve;
 			this._bgPrewarmTimer = setTimeout(() => {
 				this._bgPrewarmTimer = undefined;
+				this._bgPrewarmTimerKind = undefined;
 				this._bgPrewarmTimerResolve = undefined;
 				void this._runLivePrefixPrewarm(source, selectedModel).then(resolve, () => resolve(false));
 			}, delayMs);
@@ -3973,7 +3985,7 @@ export class AgentSession {
 	 * Cancel in-progress compaction (manual or auto).
 	 */
 	abortCompaction(): void {
-		this.abortBackgroundCompaction();
+		this.abortBackgroundCompaction("compact_start");
 		this._compactionAbortController?.abort();
 		this._autoCompactionAbortController?.abort();
 	}
@@ -4760,7 +4772,7 @@ export class AgentSession {
 		if (this.isCompacting) {
 			throw new Error("Wait for compaction to finish before reloading.");
 		}
-		this.clearStagedCompaction();
+		this.clearStagedCompaction("config_change");
 
 		const oldRunner = this._extensionRunner;
 		const previousFlagValues = oldRunner.getFlagValues();
@@ -5066,7 +5078,7 @@ export class AgentSession {
 		targetId: string,
 		options: { summarize?: boolean; customInstructions?: string; replaceInstructions?: boolean; label?: string } = {},
 	): Promise<{ editorText?: string; cancelled: boolean; aborted?: boolean; summaryEntry?: BranchSummaryEntry }> {
-		this.clearStagedCompaction();
+		this.clearStagedCompaction("tree_navigate");
 		if (this.isStreaming || this._promptPreflightCount > 0) {
 			throw new Error("Wait for the current response to finish before navigating the session tree.");
 		}

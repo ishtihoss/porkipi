@@ -30,10 +30,11 @@ hf download meta-models/Muse-Glimmer-1.5-30B-NVFP4-assistant \
   --local-dir ~/models/Muse-Glimmer-1.5-30B-NVFP4-assistant
 ```
 
-> **Alternative official checkpoints** (from the [Meta Muse Glimmer 1.5 collection](https://huggingface.co/collections/meta-models/muse-glimmer-15)):
+> **Alternative checkpoints & NVFP4 QAT drafter** (from the [Meta Muse Glimmer 1.5 collection](https://huggingface.co/collections/meta-models/muse-glimmer-15) and [`WP-2026-12`](https://ishti.dev/papers/dflash2-nvfp4-qat/)):
 > - Base BF16: [`meta-models/Muse-Glimmer-1.5-30B`](https://huggingface.co/meta-models/Muse-Glimmer-1.5-30B)
 > - Official NVFP4: [`meta-models/Muse-Glimmer-1.5-30B-NVFP4`](https://huggingface.co/meta-models/Muse-Glimmer-1.5-30B-NVFP4)
 > - Official BF16 DFlash-2 Assistant: [`meta-models/Muse-Glimmer-1.5-30B-assistant`](https://huggingface.co/meta-models/Muse-Glimmer-1.5-30B-assistant)
+> - `WP-2026-12` QAT-Distilled `W4A16_NVFP4` Drafter (`1.84 GiB`, Apache-2.0, for reproducing our `WP-2026-12` / `WP-2026-12B` benchmarks on adapted targets): [`porkr/Muse-Glimmer-1.5-30B-Unbound-NVFP4-assistant`](https://huggingface.co/porkr/Muse-Glimmer-1.5-30B-Unbound-NVFP4-assistant) (training & NVFP4 STE exporter code: [`ishtihoss/unbound-dflash2-qat`](https://github.com/ishtihoss/unbound-dflash2-qat))
 
 ---
 

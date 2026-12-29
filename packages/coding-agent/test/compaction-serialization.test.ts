@@ -1086,4 +1086,144 @@ describe("Idle background compaction staging & instant swap", () => {
 			rmSync(tempDir, { recursive: true, force: true });
 		}
 	});
+
+	it("pre-warms live prefix on session_resume and after default compaction, skips redundant pre-warm on exact pre-warmed instant swap, and records stage/prewarm telemetry", async () => {
+		const tempDir = join(tmpdir(), `pi-live-prewarm-${Date.now()}`);
+		mkdirSync(tempDir, { recursive: true });
+		try {
+			const sm = SessionManager.inMemory();
+			sm.appendMessage({
+				role: "system",
+				content: "Live PorkiPi System Prompt",
+				timestamp: 900,
+			});
+			populateSession(sm, 6, 8000);
+
+			const settingsManager = SettingsManager.inMemory({
+				compaction: { enabled: false, reserveTokens: 16384, keepRecentTokens: 8000 },
+			});
+			const authStorage = AuthStorage.create(join(tempDir, "auth.json"));
+			await authStorage.modify("pgx", async () => ({ type: "api_key", key: "test-key" }));
+			const modelRegistry = await createModelRegistry(authStorage, tempDir);
+
+			const prewarmCalls: Array<{ opts: any; ctx: any }> = [];
+			let holdStage = false;
+			let holdPrewarm = false;
+
+			const customStreamFn = (_model: Model<any>, ctx: any, opts: any) => {
+				const isPrewarm = opts?.headers?.["X-PorkiPi-Prewarm"] === "1";
+				if (isPrewarm) prewarmCalls.push({ opts, ctx });
+				const stream = createAssistantMessageEventStream();
+				if ((isPrewarm && holdPrewarm) || (!isPrewarm && holdStage)) {
+					opts?.signal?.addEventListener("abort", () => {
+						stream.push({
+							type: "error",
+							reason: "aborted",
+							error: {
+								role: "assistant",
+								content: [],
+								api: "openai-completions",
+								provider: "pgx",
+								model: pgxModel.id,
+								usage: zeroUsage,
+								stopReason: "aborted",
+								errorMessage: "Request was aborted",
+								timestamp: Date.now(),
+							},
+						});
+					});
+					return stream;
+				}
+				queueMicrotask(() => {
+					stream.push({
+						type: "done",
+						reason: "stop",
+						message: {
+							role: "assistant",
+							content: [{ type: "text", text: "## Goal\nCompacted summary" }],
+							api: "openai-completions",
+							provider: "pgx",
+							model: pgxModel.id,
+							usage: zeroUsage,
+							stopReason: "stop",
+							timestamp: Date.now(),
+						},
+					});
+				});
+				return stream;
+			};
+
+			const agent = new Agent({
+				streamFn: customStreamFn as any,
+				initialState: {
+					model: pgxModel,
+					thinkingLevel: "xhigh",
+					systemPrompt: "Live PorkiPi System Prompt",
+					tools: [],
+				},
+			});
+
+			const session = new AgentSession({
+				agent,
+				cwd: tempDir,
+				sessionManager: sm,
+				settingsManager,
+				modelRuntime: getModelRuntime(modelRegistry),
+				resourceLoader: createTestResourceLoader(),
+			});
+
+			// 1. Resumed session live-prefix pre-warm parks KV and records session_resume telemetry
+			expect(await session.prewarmLivePrefix({ delayMs: 20, source: "session_resume" })).toBe(true);
+			expect(prewarmCalls).toHaveLength(1);
+			expect(session.getStagedCompactionStatus().lastPrewarmSource).toBe("session_resume");
+			expect(session.getStagedCompactionStatus().lastPrewarmOutcome).toBe("parked");
+
+			// 2. Aborting an in-flight resumed-session pre-warm records "aborted" and resolves false
+			holdPrewarm = true;
+			const abortedPrewarmPromise = session.prewarmLivePrefix({ delayMs: 10, source: "session_resume" });
+			await new Promise((r) => setTimeout(r, 40));
+			session.abortBackgroundCompaction("user_input");
+			expect(await abortedPrewarmPromise).toBe(false);
+			expect(session.getStagedCompactionStatus().lastPrewarmOutcome).toBe("aborted");
+			holdPrewarm = false;
+
+			// 3. Aborting an in-flight background stage records exact abort reason ("tool_exit")
+			holdStage = true;
+			const abortedStagePromise = session.stageBackgroundCompaction({ allowDuringToolExecution: true });
+			await new Promise((r) => setTimeout(r, 30));
+			session.abortBackgroundCompaction("tool_exit");
+			expect(await abortedStagePromise).toBe(false);
+			expect(session.getStagedCompactionStatus().lastStageAbortReason).toBe("tool_exit");
+			holdStage = false;
+
+			// 4. Foreground compact() with no stage records stageResolution="no_stage" and fires post_compact pre-warm after 650ms
+			prewarmCalls.length = 0;
+			const unstageCompact = await session.compact();
+			expect(unstageCompact.stageResolution).toBe("no_stage");
+			expect(unstageCompact.prewarmedAtSwap).toBe(false);
+			expect(prewarmCalls).toHaveLength(0);
+			await new Promise((r) => setTimeout(r, 800));
+			expect(prewarmCalls).toHaveLength(1);
+			expect(session.getStagedCompactionStatus().lastPrewarmSource).toBe("post_compact");
+			expect(session.getStagedCompactionStatus().lastPrewarmOutcome).toBe("parked");
+
+			// 5. Add more turns, stage + pre-warm, then compact() -> stageResolution="instant", prewarmedAtSwap=true, 0 redundant post_compact pre-warms
+			populateSession(sm, 6, 8000);
+			prewarmCalls.length = 0;
+			expect(await session.stageBackgroundCompaction({ allowDuringToolExecution: true })).toBe(true);
+			await new Promise((r) => setTimeout(r, 500));
+			expect(prewarmCalls).toHaveLength(1);
+			expect(session.getStagedCompactionStatus().prewarmed).toBe(true);
+
+			const instantCompact = await session.compact();
+			expect(instantCompact.stageResolution).toBe("instant");
+			expect(instantCompact.prewarmedAtSwap).toBe(true);
+			await new Promise((r) => setTimeout(r, 800));
+			expect(prewarmCalls).toHaveLength(1); // No redundant post_compact prewarm when exact branch was already parked
+
+			session.dispose();
+		} finally {
+			rmSync(tempDir, { recursive: true, force: true });
+		}
+	});
 });

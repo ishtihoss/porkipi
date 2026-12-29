@@ -384,14 +384,13 @@ export class ExtensionRunner {
 	private compactFn: (options?: CompactOptions) => void = () => {};
 	private stageBackgroundCompactionFn: (options?: { allowDuringToolExecution?: boolean }) => Promise<boolean> =
 		async () => false;
-	private abortBackgroundCompactionFn: () => void = () => {};
-	private getStagedCompactionStatusFn: () => {
-		staged: boolean;
-		inFlight: boolean;
-		firstKeptEntryId?: string;
-		summarizedEntries?: number;
-		tokensAtStage?: number;
-	} = () => ({ staged: false, inFlight: false });
+	private abortBackgroundCompactionFn: (reason?: import("./types.ts").BackgroundStageAbortReason) => void = () => {};
+	private prewarmLivePrefixFn: (options?: import("./types.ts").LivePrewarmOptions) => Promise<boolean> = async () =>
+		false;
+	private getStagedCompactionStatusFn: () => import("./types.ts").StagedCompactionStatus = () => ({
+		staged: false,
+		inFlight: false,
+	});
 	private getSystemPromptFn: () => string = () => "";
 	private getSystemPromptOptionsFn: () => BuildSystemPromptOptions = () =>
 		normalizeBuildSystemPromptOptions({ cwd: this.cwd });
@@ -473,6 +472,7 @@ export class ExtensionRunner {
 		this.compactFn = contextActions.compact;
 		this.stageBackgroundCompactionFn = contextActions.stageBackgroundCompaction ?? (async () => false);
 		this.abortBackgroundCompactionFn = contextActions.abortBackgroundCompaction ?? (() => {});
+		this.prewarmLivePrefixFn = contextActions.prewarmLivePrefix ?? (async () => false);
 		this.getStagedCompactionStatusFn =
 			contextActions.getStagedCompactionStatus ?? (() => ({ staged: false, inFlight: false }));
 		this.getSystemPromptFn = contextActions.getSystemPrompt;
@@ -986,13 +986,21 @@ export class ExtensionRunner {
 				runner.assertActive();
 				return runner.stageBackgroundCompactionFn(options);
 			},
-			abortBackgroundCompaction: () => {
+			abortBackgroundCompaction: (reason) => {
 				try {
 					runner.assertActive();
 				} catch {
 					return;
 				}
-				runner.abortBackgroundCompactionFn();
+				runner.abortBackgroundCompactionFn(reason);
+			},
+			prewarmLivePrefix: (options) => {
+				try {
+					runner.assertActive();
+				} catch {
+					return Promise.resolve(false);
+				}
+				return runner.prewarmLivePrefixFn(options);
 			},
 			getStagedCompactionStatus: () => {
 				try {

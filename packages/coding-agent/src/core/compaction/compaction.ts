@@ -104,6 +104,14 @@ function getMessagesFromProjectedEntryForCompaction(entry: ProjectedSessionEntry
 }
 
 /** Result from compact() - SessionManager adds uuid/parentUuid when saving */
+export type CompactionStageResolutionKind =
+	| "instant"
+	| "delta_plan"
+	| "diverged"
+	| "custom_instructions"
+	| "extension"
+	| "no_stage";
+
 export interface CompactionResult<T = unknown> {
 	summary: string;
 	firstKeptEntryId: string;
@@ -113,6 +121,10 @@ export interface CompactionResult<T = unknown> {
 	usage?: Usage;
 	/** Extension-specific data (e.g., ArtifactIndex, version markers for structured compaction) */
 	details?: T;
+	/** How background staged compaction resolved when this compaction ran. */
+	stageResolution?: CompactionStageResolutionKind;
+	/** True when an exact post-stage KV pre-warm was already parked in unified RAM at swap time. */
+	prewarmedAtSwap?: boolean;
 }
 
 // ============================================================================

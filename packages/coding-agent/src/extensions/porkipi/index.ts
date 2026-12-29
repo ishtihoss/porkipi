@@ -28,7 +28,12 @@ import {
 	visibleWidth,
 } from "@earendil-works/pi-tui";
 import { getAgentDir } from "../../config.ts";
-import type { ExtensionAPI, ExtensionCommandContext, ExtensionContext } from "../../core/extensions/types.ts";
+import type {
+	BackgroundStageAbortReason,
+	ExtensionAPI,
+	ExtensionCommandContext,
+	ExtensionContext,
+} from "../../core/extensions/types.ts";
 import { formatCwdForFooter, formatTokens } from "../../modes/interactive/components/footer.ts";
 import { editInExternalEditor, stopForExternalEditor } from "../../modes/interactive/external-editor.ts";
 import {
@@ -332,6 +337,48 @@ export default function porkipiExtension(pi: ExtensionAPI) {
 	let bgStageDebounceTimer: ReturnType<typeof setTimeout> | undefined;
 	let bgStageIdlePollTimer: ReturnType<typeof setInterval> | undefined;
 	let lastManagedWorkingMessage: string | undefined;
+	let stageInFlightLogged = false;
+	let lastLoggedPrewarmSeq = 0;
+	let lastLoggedStageAbortSeq = 0;
+	let midTaskAutoCompactResuming = false;
+
+	const flushStageAbortTelemetry = (ctx?: ExtensionContext, contextLabel?: string): void => {
+		const st = (ctx ?? activeCtx)?.getStagedCompactionStatus?.();
+		const seq = st?.lastStageAbortSeq ?? 0;
+		if (!st || seq <= lastLoggedStageAbortSeq || !st.lastStageAbortReason) {
+			return;
+		}
+		lastLoggedStageAbortSeq = seq;
+		const abortDur = st.lastStageDurationMs !== undefined ? `, ${formatDurationCompact(st.lastStageDurationMs)}` : "";
+		const prefix = contextLabel
+			? `[STAGE] Background stage aborted during ${contextLabel}`
+			: "[STAGE] Idle background stage aborted";
+		recordWorklog(
+			"COMPACT",
+			`${prefix} (reason=${st.lastStageAbortReason}${abortDur}) - live context & KV untouched`,
+		);
+	};
+
+	const flushPrewarmTelemetry = (ctx?: ExtensionContext): void => {
+		const st = (ctx ?? activeCtx)?.getStagedCompactionStatus?.();
+		const seq = st?.lastPrewarmSeq ?? 0;
+		if (!st || seq <= lastLoggedPrewarmSeq || !st.lastPrewarmOutcome || !st.lastPrewarmSource) {
+			return;
+		}
+		lastLoggedPrewarmSeq = seq;
+		const src = st.lastPrewarmSource;
+		const tokStr = st.lastPrewarmTokens ? `~${formatCompactCount(st.lastPrewarmTokens)} tok` : "prefix";
+		const durStr =
+			st.lastPrewarmDurationMs !== undefined ? ` in ${formatDurationCompact(st.lastPrewarmDurationMs)}` : "";
+		if (st.lastPrewarmOutcome === "parked") {
+			recordWorklog("COMPACT", `[PREWARM] Parked ${tokStr} (${src})${durStr} - NVFP4 KV branch ready`);
+		} else {
+			recordWorklog(
+				"COMPACT",
+				`[PREWARM] Pre-warm ${st.lastPrewarmOutcome} (${src}, ${tokStr}${durStr}) - completed KV chunks retained`,
+			);
+		}
+	};
 
 	const stopIdleBgRenderPoll = (): void => {
 		if (bgStageIdlePollTimer) {
@@ -370,31 +417,36 @@ export default function porkipiExtension(pi: ExtensionAPI) {
 	};
 
 	const startIdleBgRenderPoll = (ctx: ExtensionContext): void => {
-		if (!ctx.hasUI || process.env.VITEST) return;
+		if (process.env.VITEST) return;
 		stopIdleBgRenderPoll();
 		const startedAt = Date.now();
 		let lastActiveAt = startedAt;
 		bgStageIdlePollTimer = setInterval(() => {
 			const now = Date.now();
+			flushPrewarmTelemetry(ctx);
 			const st = ctx.getStagedCompactionStatus?.();
 			const active = Boolean(st?.inFlight || st?.prewarmInFlight);
 			if (active) lastActiveAt = now;
-			requestRenderRef?.();
-			// Stop once both staging and post-stage pre-warm settle (allowing for the 1.5s handoff timer).
+			if (ctx.hasUI) {
+				requestRenderRef?.();
+			}
+			// Stop once both staging and post-stage/post-compact pre-warm settle (allowing for handoff timers).
 			if ((!active && (st?.prewarmed || now - lastActiveAt > 3000)) || now - startedAt > 120_000) {
+				flushPrewarmTelemetry(ctx);
 				stopIdleBgRenderPoll();
 			}
 		}, 500);
 		if (typeof bgStageIdlePollTimer.unref === "function") bgStageIdlePollTimer.unref();
 	};
 
-	const cancelBgStageTimer = (ctx?: ExtensionContext): void => {
+	const cancelBgStageTimer = (ctx?: ExtensionContext, reason: BackgroundStageAbortReason = "user_input"): void => {
 		if (bgStageDebounceTimer) {
 			clearTimeout(bgStageDebounceTimer);
 			bgStageDebounceTimer = undefined;
 		}
 		stopIdleBgRenderPoll();
-		ctx?.abortBackgroundCompaction?.();
+		ctx?.abortBackgroundCompaction?.(reason);
+		flushPrewarmTelemetry(ctx);
 		syncBgStageWorkingMessage(ctx, true);
 	};
 	let pendingMidTaskAutoCompact = false;
@@ -1347,6 +1399,7 @@ export default function porkipiExtension(pi: ExtensionAPI) {
 			}
 			if (activeTools.size > 0) {
 				toolSpinnerFrame = (toolSpinnerFrame + 1) % 1000;
+				flushPrewarmTelemetry(ctx);
 				syncBgStageWorkingMessage(ctx);
 				toolWidgetRenderRef?.();
 			}
@@ -1840,12 +1893,19 @@ export default function porkipiExtension(pi: ExtensionAPI) {
 
 	pi.on("session_start", (_event, ctx) => {
 		activeCtx = ctx;
-		cancelBgStageTimer(ctx);
+		const initStageStatus = ctx.getStagedCompactionStatus?.();
+		lastLoggedPrewarmSeq = initStageStatus?.lastPrewarmSeq ?? 0;
+		lastLoggedStageAbortSeq = initStageStatus?.lastStageAbortSeq ?? 0;
+		cancelBgStageTimer(ctx, "shutdown");
+		lastLoggedPrewarmSeq = ctx.getStagedCompactionStatus?.().lastPrewarmSeq ?? lastLoggedPrewarmSeq;
+		lastLoggedStageAbortSeq = ctx.getStagedCompactionStatus?.().lastStageAbortSeq ?? lastLoggedStageAbortSeq;
+		stageInFlightLogged = false;
 		telemetry.restoreThinkingLevel = undefined;
 		telemetry.overrideThinkingLevel = undefined;
 		sawCompletedAssistantTurn = false;
 		autoCompactInFlight = false;
 		pendingMidTaskAutoCompact = false;
+		midTaskAutoCompactResuming = false;
 		lastPostCompactPercent = undefined;
 		compactTriggerSource = undefined;
 		lastCompaction = undefined;
@@ -1890,10 +1950,23 @@ export default function porkipiExtension(pi: ExtensionAPI) {
 		}
 		startUpdateWatch(ctx);
 		scheduleWorkspaceRetrievalSync(ctx, { full: true, delayMs: 250 });
+		if (
+			ctx.prewarmLivePrefix &&
+			ctx.sessionManager.getBranch().length >= 2 &&
+			(!ctx.model?.cost || (ctx.model.cost.input === 0 && ctx.model.cost.output === 0))
+		) {
+			startIdleBgRenderPoll(ctx);
+			void Promise.resolve(ctx.prewarmLivePrefix({ delayMs: 500, source: "session_resume" }))
+				.catch(() => false)
+				.finally(() => {
+					flushPrewarmTelemetry(ctx);
+					requestRenderRef?.();
+				});
+		}
 	});
 
 	pi.on("before_agent_start", (event, ctx) => {
-		cancelBgStageTimer(ctx);
+		cancelBgStageTimer(ctx, "turn_start");
 		// Capture clean built-in system prompt on each turn so /system view/edit/reset stays exact
 		baseSystemPromptSnapshot = event.systemPrompt;
 		if (!systemPromptOverride) return undefined;
@@ -1906,7 +1979,11 @@ export default function porkipiExtension(pi: ExtensionAPI) {
 		if (!systemPromptOverride) return undefined;
 		const current = getCurrentSystemMessage(event.messages);
 		if (!current) return undefined;
-		const baseText = baseSystemPromptSnapshot ?? getSystemMessageText(current);
+		const liveIdleBase =
+			activeCtx?.isIdle?.() && typeof activeCtx.getSystemPrompt === "function"
+				? stripAppendedSystemInstructions(activeCtx.getSystemPrompt() ?? "")
+				: undefined;
+		const baseText = liveIdleBase || baseSystemPromptSnapshot || getSystemMessageText(current);
 		const forced = applySystemPromptOverride(baseText, systemPromptOverride);
 		if (getSystemMessageText(current) === forced && event.messages[0]?.role === "system") {
 			return undefined;
@@ -1924,6 +2001,7 @@ export default function porkipiExtension(pi: ExtensionAPI) {
 
 	pi.on("model_select", (_event, ctx) => {
 		activeCtx = ctx;
+		cancelBgStageTimer(ctx, "config_change");
 		telemetry.pendingTimings = undefined;
 		telemetry.lastTtftMs = undefined;
 		telemetry.lastDecodeTokPerSec = undefined;
@@ -1942,6 +2020,9 @@ export default function porkipiExtension(pi: ExtensionAPI) {
 	});
 
 	pi.on("thinking_level_select", (event) => {
+		if (!internalThinkingChange) {
+			cancelBgStageTimer(activeCtx, "config_change");
+		}
 		if (!internalThinkingChange && telemetry.overrideThinkingLevel !== undefined) {
 			// User manually changed effort (/effort, /thinking, Shift+Tab) — don't clobber on turn end.
 			telemetry.restoreThinkingLevel = undefined;
@@ -1954,13 +2035,13 @@ export default function porkipiExtension(pi: ExtensionAPI) {
 	});
 
 	pi.on("session_tree", (_event, ctx) => {
-		cancelBgStageTimer(ctx);
+		cancelBgStageTimer(ctx, "tree_navigate");
 		cachedTotals = undefined;
 		requestRenderRef?.();
 	});
 
 	pi.on("session_shutdown", (_event, ctx) => {
-		cancelBgStageTimer(ctx);
+		cancelBgStageTimer(ctx, "shutdown");
 		stopRetrievalSyncTimer();
 		stopTickTimer();
 		stopCompactTickTimer();
@@ -1971,7 +2052,7 @@ export default function porkipiExtension(pi: ExtensionAPI) {
 
 	pi.on("session_before_compact", (event, ctx) => {
 		activeCtx = ctx;
-		cancelBgStageTimer(ctx);
+		cancelBgStageTimer(ctx, "compact_start");
 		const now = Date.now();
 		const effectiveReason = compactTriggerSource === "auto" ? "auto" : event.reason;
 		const msgsCount = event.preparation.messagesToSummarize.length + event.preparation.turnPrefixMessages.length;
@@ -2072,10 +2153,25 @@ export default function porkipiExtension(pi: ExtensionAPI) {
 		const pctSaved =
 			tokensBefore > 0 ? Math.max(0, Math.round(((tokensBefore - tokensAfter) / tokensBefore) * 100)) : 0;
 		const durStr = durationMs !== undefined ? ` in ${formatDurationCompact(durationMs)}` : "";
+		const stageNote = event.stageResolution ? `, stage=${event.stageResolution}` : "";
+		const willPrewarmIdle =
+			!event.prewarmedAtSwap &&
+			!event.willRetry &&
+			!pendingMidTaskAutoCompact &&
+			!midTaskAutoCompactResuming &&
+			(event.prewarmScheduled ?? (!ctx.model?.cost || (ctx.model.cost.input === 0 && ctx.model.cost.output === 0)));
+		const kvTailNote = event.prewarmedAtSwap
+			? "pre-warmed NVFP4 KV branch active"
+			: willPrewarmIdle
+				? "idle KV pre-warm scheduled"
+				: "next turn re-prefills compact prefix, then KV hits resume";
 		recordWorklog(
 			"COMPACT",
-			`[COMPACT] Condensed ${formatCompactCount(tokensBefore)} → ~${formatCompactCount(tokensAfter)} tok (-${pctSaved}%${durStr}) — next turn re-prefills compact prefix, then KV hits resume`,
+			`[COMPACT] Condensed ${formatCompactCount(tokensBefore)} -> ~${formatCompactCount(tokensAfter)} tok (-${pctSaved}%${durStr}${stageNote}) - ${kvTailNote}`,
 		);
+		if (willPrewarmIdle) {
+			startIdleBgRenderPoll(ctx);
+		}
 		requestRenderRef?.();
 	});
 
@@ -2096,7 +2192,7 @@ export default function porkipiExtension(pi: ExtensionAPI) {
 	// Per-turn thinking effort prefix: `@low `, `@med `, `@high `, `@xhigh `, `@off `
 	pi.on("input", (event, ctx) => {
 		activeCtx = ctx;
-		cancelBgStageTimer(ctx);
+		cancelBgStageTimer(ctx, "user_input");
 		if (toastWidgetMounted && event.source !== "extension") {
 			clearToastWidget(ctx);
 		}
@@ -2126,7 +2222,7 @@ export default function porkipiExtension(pi: ExtensionAPI) {
 
 	pi.on("before_provider_request", (_event, ctx) => {
 		activeCtx = ctx;
-		cancelBgStageTimer(ctx);
+		cancelBgStageTimer(ctx, "turn_start");
 		telemetry.phase = "prefill";
 		telemetry.requestStartedAt = Date.now();
 		telemetry.firstTokenAt = undefined;
@@ -2590,28 +2686,40 @@ export default function porkipiExtension(pi: ExtensionAPI) {
 						return;
 					}
 					const t0 = Date.now();
+					const activeToolLabel = telemetry.activeToolName ?? pickPrimaryActiveTool()?.toolName ?? event.toolName;
+					const wasAlreadyInFlight = Boolean(ctx.getStagedCompactionStatus?.().inFlight);
 					const stagePromise = ctx.stageBackgroundCompaction?.({ allowDuringToolExecution: true });
-					if (ctx.getStagedCompactionStatus?.().inFlight) {
+					const nowInFlight = Boolean(ctx.getStagedCompactionStatus?.().inFlight);
+					if (nowInFlight && !wasAlreadyInFlight && !stageInFlightLogged) {
+						stageInFlightLogged = true;
 						syncBgStageWorkingMessage(ctx);
 						recordWorklog(
 							"COMPACT",
-							`[STAGE] gpu compacting while ${event.toolName} runs at ${pctNow.toFixed(0)}% (≥${toolStagePct}% tool-downtime target): KV-forking older turns on idle GPU`,
+							`[STAGE] gpu compacting while ${activeToolLabel} runs at ${pctNow.toFixed(0)}% (>=${toolStagePct}% tool-downtime target): KV-forking older turns on idle GPU`,
 						);
 						toolWidgetRenderRef?.();
 						requestRenderRef?.();
 					}
 					void stagePromise
 						?.then((stagedOk) => {
-							if (!stagedOk) return;
 							const elapsed = Date.now() - t0;
 							const status = ctx.getStagedCompactionStatus?.();
+							if (!stagedOk) {
+								flushStageAbortTelemetry(ctx, activeToolLabel);
+								return;
+							}
 							recordWorklog(
 								"COMPACT",
-								`[STAGE] Silently pre-staged ${status?.summarizedEntries ?? 0} older entries during ${event.toolName} execution at ${pctNow.toFixed(0)}% (≥${toolStagePct}% tool-downtime target) in ${formatDurationCompact(elapsed)} — ${config.autoCompactPercent}% auto-compact ready for instant swap`,
+								`[STAGE] Silently pre-staged ${status?.summarizedEntries ?? 0} older entries during ${activeToolLabel} execution at ${pctNow.toFixed(0)}% (>=${toolStagePct}% tool-downtime target) in ${formatDurationCompact(elapsed)} - ${config.autoCompactPercent}% auto-compact ready for instant swap`,
 							);
 						})
 						.catch(() => {})
 						.finally(() => {
+							if (!ctx.getStagedCompactionStatus?.().inFlight) {
+								stageInFlightLogged = false;
+							}
+							flushStageAbortTelemetry(ctx, activeToolLabel);
+							flushPrewarmTelemetry(ctx);
 							syncBgStageWorkingMessage(ctx);
 							toolWidgetRenderRef?.();
 							requestRenderRef?.();
@@ -2672,7 +2780,7 @@ export default function porkipiExtension(pi: ExtensionAPI) {
 			clearToolWidget(ctx);
 			// Release any still-running tool-downtime background stage/prewarm right as the last tool
 			// finishes so PGX's worker is already free before the next turn's HTTP request arrives.
-			cancelBgStageTimer(ctx);
+			cancelBgStageTimer(ctx, "tool_exit");
 		}
 		requestRenderRef?.();
 	});
@@ -2767,6 +2875,7 @@ export default function porkipiExtension(pi: ExtensionAPI) {
 
 		const resumeAfterCompact = pendingMidTaskAutoCompact;
 		pendingMidTaskAutoCompact = false;
+		midTaskAutoCompactResuming = resumeAfterCompact;
 		const hadCompletedTurn = sawCompletedAssistantTurn || resumeAfterCompact;
 		sawCompletedAssistantTurn = false;
 		const usage = ctx.getContextUsage();
@@ -2798,6 +2907,8 @@ export default function porkipiExtension(pi: ExtensionAPI) {
 				onComplete: (result) => {
 					autoCompactInFlight = false;
 					compactTriggerSource = undefined;
+					const shouldResumeNow = resumeAfterCompact;
+					midTaskAutoCompactResuming = false;
 					if (result.estimatedTokensAfter !== undefined) {
 						if (lastCompaction) {
 							lastCompaction.tokensAfter = result.estimatedTokensAfter;
@@ -2807,7 +2918,8 @@ export default function porkipiExtension(pi: ExtensionAPI) {
 						}
 					}
 					requestRenderRef?.();
-					if (resumeAfterCompact && ctx.isIdle() && !ctx.hasPendingMessages()) {
+					if (shouldResumeNow && ctx.isIdle() && !ctx.hasPendingMessages()) {
+						cancelBgStageTimer(ctx, "turn_start");
 						if (ctx.hasUI) {
 							ctx.ui.notify("Auto-compaction complete — resuming in-progress task...", "info");
 						}
@@ -2819,10 +2931,15 @@ export default function porkipiExtension(pi: ExtensionAPI) {
 				onError: () => {
 					autoCompactInFlight = false;
 					compactTriggerSource = undefined;
+					midTaskAutoCompactResuming = false;
 					clearCompactionWidget(ctx);
 				},
 			});
-		} else if (
+		} else {
+			midTaskAutoCompactResuming = false;
+		}
+		if (
+			!autoCompactInFlight &&
 			ctx.stageBackgroundCompaction &&
 			(!ctx.model?.cost || (ctx.model.cost.input === 0 && ctx.model.cost.output === 0)) &&
 			shouldTriggerBackgroundStage({
@@ -2855,17 +2972,22 @@ export default function porkipiExtension(pi: ExtensionAPI) {
 				}
 				void stagePromise
 					?.then((stagedOk) => {
-						if (!stagedOk) return;
 						const elapsed = Date.now() - t0;
 						const status = ctx.getStagedCompactionStatus?.();
+						if (!stagedOk) {
+							flushStageAbortTelemetry(ctx);
+							return;
+						}
 						recordWorklog(
 							"COMPACT",
-							`[STAGE] Silently pre-staged ${status?.summarizedEntries ?? 0} older entries at ${pctNow.toFixed(0)}% (≥${stagePctTarget}% stage target) in ${formatDurationCompact(elapsed)} — ${config.autoCompactPercent}% auto-compact ready for instant swap`,
+							`[STAGE] Silently pre-staged ${status?.summarizedEntries ?? 0} older entries at ${pctNow.toFixed(0)}% (>=${stagePctTarget}% stage target) in ${formatDurationCompact(elapsed)} - ${config.autoCompactPercent}% auto-compact ready for instant swap`,
 						);
 						startIdleBgRenderPoll(ctx);
 					})
 					.catch(() => {})
 					.finally(() => {
+						flushStageAbortTelemetry(ctx);
+						flushPrewarmTelemetry(ctx);
 						requestRenderRef?.();
 					});
 			}, 450);
@@ -3689,6 +3811,7 @@ export default function porkipiExtension(pi: ExtensionAPI) {
 		next: SystemPromptOverride | undefined,
 		opts?: { persist?: boolean; notify?: boolean },
 	): string => {
+		cancelBgStageTimer(ctx, "config_change");
 		const base = getCleanBaseSystemPrompt(ctx);
 		const normalized = next ? normalizeSystemPromptOverride(next) : undefined;
 		if (!normalized || (normalized.mode === "replace" && normalized.text === base)) {
@@ -4069,6 +4192,9 @@ export default function porkipiExtension(pi: ExtensionAPI) {
 		if (sub === "reload") {
 			const before = systemPromptOverride;
 			const changed = syncSavedSystemPromptFromDisk();
+			if (changed) {
+				cancelBgStageTimer(ctx, "config_change");
+			}
 			if (!systemPromptOverride) {
 				ctx.ui.notify(
 					before

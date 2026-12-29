@@ -35,6 +35,7 @@ export type {
 	// App keybindings (for custom editors)
 	AppKeybinding,
 	AutocompleteProviderFactory,
+	BackgroundStageAbortReason,
 	// Events - Tool (ToolCallEvent types)
 	BashToolCallEvent,
 	BashToolResultEvent,
@@ -112,6 +113,7 @@ export type {
 	InputSource,
 	KeybindingHints,
 	KeybindingsManager,
+	LivePrewarmOptions,
 	LoadExtensionsResult,
 	LsToolCallEvent,
 	LsToolResultEvent,
@@ -134,6 +136,8 @@ export type {
 	PendingNamespace,
 	PowerShellToolCallEvent,
 	PowerShellToolResultEvent,
+	PrewarmOutcomeKind,
+	PrewarmTriggerSource,
 	ProjectTrustContext,
 	ProjectTrustEvent,
 	ProjectTrustEventDecision,
@@ -177,6 +181,7 @@ export type {
 	SetLabelHandler,
 	SetModelHandler,
 	SetThinkingLevelHandler,
+	StagedCompactionStatus,
 	SystemPromptModel,
 	TerminalInputHandler,
 	ThinkingLevelSelectEvent,

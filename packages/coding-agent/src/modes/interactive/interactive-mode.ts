@@ -2542,7 +2542,8 @@ export class InteractiveMode {
 				})();
 			},
 			stageBackgroundCompaction: (options) => this.session.stageBackgroundCompaction(options),
-			abortBackgroundCompaction: () => this.session.abortBackgroundCompaction(),
+			abortBackgroundCompaction: (reason) => this.session.abortBackgroundCompaction(reason),
+			prewarmLivePrefix: (options) => this.session.prewarmLivePrefix(options),
 			getStagedCompactionStatus: () => this.session.getStagedCompactionStatus(),
 			getSystemPrompt: () => this.session.systemPrompt,
 		});

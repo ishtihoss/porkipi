@@ -2,6 +2,7 @@ import { mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { ThinkingLevel } from "@earendil-works/pi-agent-core";
+import { CombinedAutocompleteProvider } from "@earendil-works/pi-tui";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type {
 	ExtensionAPI,
@@ -9,6 +10,7 @@ import type {
 	ExtensionContext,
 	RegisteredCommand,
 } from "../src/core/extensions/types.ts";
+import { BUILTIN_SLASH_COMMANDS } from "../src/core/slash-commands.ts";
 import { PORKIPI_GITHUB_RELEASES_API, PORKIPI_VERSION } from "../src/extensions/porkipi/helpers.ts";
 import porkipiExtension from "../src/extensions/porkipi/index.ts";
 
@@ -40,6 +42,7 @@ interface FakeHarnessOptions {
 	modelProvider?: string;
 	reasoning?: boolean;
 	branchEntries?: Array<Record<string, unknown>>;
+	sessionFile?: string;
 	isIdle?: boolean;
 	hasPendingMessages?: boolean;
 }
@@ -62,19 +65,34 @@ function createFakeExtensionHarness(opts: FakeHarnessOptions = {}) {
 		| undefined;
 	let customDialogDriver: ((comp: any, done: (val: any) => void) => void) | undefined;
 
-	let stagedStatus = {
+	let stagedStatus: Record<string, any> = {
 		staged: false,
 		inFlight: false,
 		prewarmInFlight: false,
 		prewarmed: false,
 		summarizedEntries: 0,
+		lastPrewarmSeq: 0,
+		lastStageAbortSeq: 0,
 	};
 
 	const stageBackgroundCompaction = vi.fn(async (_stageOpts?: { allowDuringToolExecution?: boolean }) => true);
-	const abortBackgroundCompaction = vi.fn(() => {
+	const abortBackgroundCompaction = vi.fn((reason?: string) => {
+		if (stagedStatus.inFlight && reason) {
+			stagedStatus.lastStageAbortReason = reason;
+			stagedStatus.lastStageDurationMs = 12_400;
+			stagedStatus.lastStageAbortSeq = (stagedStatus.lastStageAbortSeq ?? 0) + 1;
+		}
+		if (stagedStatus.prewarmInFlight) {
+			stagedStatus.lastPrewarmSource = stagedStatus.lastPrewarmSource ?? "post_stage";
+			stagedStatus.lastPrewarmOutcome = "aborted";
+			stagedStatus.lastPrewarmTokens = stagedStatus.lastPrewarmTokens ?? 38_000;
+			stagedStatus.lastPrewarmDurationMs = 950;
+			stagedStatus.lastPrewarmSeq = (stagedStatus.lastPrewarmSeq ?? 0) + 1;
+		}
 		stagedStatus.inFlight = false;
 		stagedStatus.prewarmInFlight = false;
 	});
+	const prewarmLivePrefix = vi.fn(async (_prewarmOpts?: { delayMs?: number; source?: string }) => true);
 	const compact = vi.fn((compactOpts?: { onComplete?: (r: any) => void; onError?: (e: any) => void }) => {
 		compactOpts?.onComplete?.({ estimatedTokensAfter: 30_000 });
 	});
@@ -140,7 +158,7 @@ function createFakeExtensionHarness(opts: FakeHarnessOptions = {}) {
 		},
 		sessionManager: {
 			getSessionId: () => "sess-harness-01",
-			getSessionFile: () => undefined,
+			getSessionFile: () => opts.sessionFile,
 			getBranch: () => branchEntries,
 			getEntries: () => branchEntries,
 		},
@@ -154,6 +172,7 @@ function createFakeExtensionHarness(opts: FakeHarnessOptions = {}) {
 		hasPendingMessages: () => hasPendingMessagesState,
 		stageBackgroundCompaction,
 		abortBackgroundCompaction,
+		prewarmLivePrefix,
 		getStagedCompactionStatus: () => ({ ...stagedStatus }),
 		compact,
 		abort,
@@ -208,6 +227,7 @@ function createFakeExtensionHarness(opts: FakeHarnessOptions = {}) {
 		sentUserMessages,
 		stageBackgroundCompaction,
 		abortBackgroundCompaction,
+		prewarmLivePrefix,
 		compact,
 		abort,
 		navigateTree,
@@ -575,5 +595,142 @@ describe("PorkiPi extension synthetic-event harness (index.ts)", () => {
 		expect(h.navigateTree).toHaveBeenCalledWith("e1");
 		expect(h.notifications.some((n) => n.message.includes("Branched cleanly before #2"))).toBe(true);
 		await h.emit("session_shutdown");
+	});
+
+	it("pre-warms live prefix on resumed session_start, dedupes in-flight stage logs, and records stage abort + resolution telemetry", async () => {
+		const sessionFile = join(tempAgentDir, "session.jsonl");
+		// 1. Fresh empty session does NOT pre-warm on session_start
+		const fresh = createFakeExtensionHarness({ branchEntries: [] });
+		await fresh.emit("session_start");
+		expect(fresh.prewarmLivePrefix).not.toHaveBeenCalled();
+		await fresh.emit("session_shutdown");
+
+		// 2. Resumed session (>=2 entries) fires prewarmLivePrefix(session_resume) and logs [PREWARM]
+		const h = createFakeExtensionHarness({
+			sessionFile,
+			contextTokens: 155_000,
+			contextWindow: 262_144,
+			branchEntries: [
+				{
+					id: "e1",
+					parentId: null,
+					type: "message",
+					message: { role: "user", content: [{ type: "text", text: "resume check" }] },
+				},
+				{
+					id: "e2",
+					parentId: "e1",
+					type: "message",
+					message: { role: "assistant", content: [{ type: "text", text: "ready" }] },
+				},
+			],
+		});
+		h.prewarmLivePrefix.mockImplementation(async () => {
+			h.setStagedStatus({
+				lastPrewarmSeq: 1,
+				lastPrewarmSource: "session_resume",
+				lastPrewarmOutcome: "parked",
+				lastPrewarmTokens: 155_000,
+				lastPrewarmDurationMs: 410,
+			});
+			return true;
+		});
+
+		await h.emit("session_start");
+		await Promise.resolve();
+		await Promise.resolve();
+		expect(h.prewarmLivePrefix).toHaveBeenCalledWith({ delayMs: 500, source: "session_resume" });
+
+		// 3. Dedupe "gpu compacting while bash runs" across overlapping tool calls and log exact abort reason on tool exit
+		let resolveStage!: (ok: boolean) => void;
+		h.stageBackgroundCompaction.mockImplementation(() => {
+			h.setStagedStatus({ inFlight: true });
+			return new Promise<boolean>((resolve) => {
+				resolveStage = resolve;
+			});
+		});
+
+		await h.emit("tool_execution_start", {
+			toolCallId: "tc-a",
+			toolName: "bash",
+			args: { command: "pytest -q" },
+		});
+		await vi.advanceTimersByTimeAsync(1300);
+		expect(h.stageBackgroundCompaction).toHaveBeenCalledTimes(1);
+
+		// Second parallel bash tool starts while stage is already in flight -> must not emit duplicate start log
+		await h.emit("tool_execution_start", {
+			toolCallId: "tc-b",
+			toolName: "bash",
+			args: { command: "tsc --noEmit" },
+		});
+		await vi.advanceTimersByTimeAsync(1500);
+
+		await h.emit("tool_execution_end", { toolCallId: "tc-a", toolName: "bash" });
+		await h.emit("tool_execution_end", { toolCallId: "tc-b", toolName: "bash" });
+		expect(h.abortBackgroundCompaction).toHaveBeenCalledWith("tool_exit");
+		resolveStage(false);
+		await Promise.resolve();
+		await Promise.resolve();
+
+		// 4. session_compact logs stageResolution and accurate KV prewarm status
+		await h.emit("session_compact", {
+			reason: "threshold",
+			willRetry: false,
+			stageResolution: "instant",
+			prewarmedAtSwap: true,
+			compactionEntry: {
+				id: "cmp-instant",
+				tokensBefore: 184_000,
+				firstKeptEntryId: "e2",
+				summary: "Instant staged summary",
+			},
+		});
+
+		const worklogRaw = readFileSync(join(tempAgentDir, "porkipi-worklog", "current.jsonl"), "utf8");
+		const entries = worklogRaw
+			.trim()
+			.split("\n")
+			.map((l) => JSON.parse(l) as { k: string; t: string });
+
+		const stageStarts = entries.filter((e) => e.t.includes("[STAGE] gpu compacting while bash runs"));
+		expect(stageStarts).toHaveLength(1);
+		expect(entries.some((e) => e.t.includes("[PREWARM] Parked") && e.t.includes("session_resume"))).toBe(true);
+		expect(
+			entries.some((e) => e.t.includes("[STAGE] Background stage aborted") && e.t.includes("reason=tool_exit")),
+		).toBe(true);
+		expect(
+			entries.some((e) => e.t.includes("stage=instant") && e.t.includes("pre-warmed NVFP4 KV branch active")),
+		).toBe(true);
+
+		// 5. Subsequent skipped/already_fresh stage returning false must NOT re-log stale abort reason
+		h.stageBackgroundCompaction.mockImplementation(async () => false);
+		await h.emit("tool_execution_start", {
+			toolCallId: "tc-skip",
+			toolName: "bash",
+			args: { command: "echo ok" },
+		});
+		await vi.advanceTimersByTimeAsync(1500);
+		await h.emit("tool_execution_end", { toolCallId: "tc-skip", toolName: "bash" });
+		const entriesAfterSkip = readFileSync(join(tempAgentDir, "porkipi-worklog", "current.jsonl"), "utf8")
+			.trim()
+			.split("\n")
+			.map((l) => JSON.parse(l) as { k: string; t: string });
+		expect(entriesAfterSkip.filter((e) => e.t.includes("[STAGE] Background stage aborted"))).toHaveLength(1);
+
+		await h.emit("session_shutdown");
+	});
+
+	it("prioritizes /resume ahead of /reset when autocompleting /res while keeping exact /reset first", async () => {
+		const provider = new CombinedAutocompleteProvider([...BUILTIN_SLASH_COMMANDS], process.cwd());
+		const controller = new AbortController();
+
+		const resSuggestions = await provider.getSuggestions(["/res"], 0, 4, { signal: controller.signal });
+		const resNames = (resSuggestions?.items ?? []).map((item) => item.value);
+		expect(resNames.indexOf("resume")).toBeGreaterThanOrEqual(0);
+		expect(resNames.indexOf("reset")).toBeGreaterThan(resNames.indexOf("resume"));
+
+		const exactReset = await provider.getSuggestions(["/reset"], 0, 6, { signal: controller.signal });
+		expect(exactReset?.items[0]?.value).toBe("reset");
 	});
 });

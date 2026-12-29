@@ -77,6 +77,7 @@ import {
 	buildStagedCompactionCheckpoint,
 	type CompactionPreparation,
 	type CompactionResult,
+	type CompactionStageResolutionKind,
 	calculateContextTokens,
 	collectEntriesForBranchSummary,
 	compact,
@@ -100,6 +101,7 @@ import { exportSessionToHtml, type ToolHtmlRenderer } from "./export-html/index.
 import { createToolHtmlRenderer } from "./export-html/tool-renderer.ts";
 import {
 	type AgentActivityOutcome,
+	type BackgroundStageAbortReason,
 	type BoundaryContextPreview,
 	type ContextUsage,
 	type ExecuteToolOptions,
@@ -109,9 +111,12 @@ import {
 	ExtensionRunner,
 	type ExtensionUIContext,
 	type InputSource,
+	type LivePrewarmOptions,
 	type MessageEndEvent,
 	type MessageStartEvent,
 	type MessageUpdateEvent,
+	type PrewarmOutcomeKind,
+	type PrewarmTriggerSource,
 	type ReplacedSessionContext,
 	type SessionBeforeCompactResult,
 	type SessionBeforeTreeResult,
@@ -478,9 +483,23 @@ export class AgentSession {
 	private _autoCompactionAbortController: AbortController | undefined = undefined;
 	private _bgCompactionAbortController: AbortController | undefined = undefined;
 	private _bgPrewarmTimer: ReturnType<typeof setTimeout> | undefined = undefined;
+	private _bgPrewarmTimerResolve: ((ok: boolean) => void) | undefined = undefined;
 	private _bgPrewarmAbortController: AbortController | undefined = undefined;
 	private _stagedCompaction: StagedCompactionCheckpoint | undefined = undefined;
 	private _stagedPrewarmed = false;
+	private _stagedPrewarmedHeadId: string | undefined = undefined;
+	private _pendingAbortReason: BackgroundStageAbortReason | undefined = undefined;
+	private _lastStageAbortReason: BackgroundStageAbortReason | undefined = undefined;
+	private _lastStageDurationMs: number | undefined = undefined;
+	private _lastStageAbortSeq = 0;
+	private _activePrewarmMeta:
+		| { source: PrewarmTriggerSource; estTokens: number; startedAt: number; abortedRecorded: boolean }
+		| undefined = undefined;
+	private _lastPrewarmSource: PrewarmTriggerSource | undefined = undefined;
+	private _lastPrewarmOutcome: PrewarmOutcomeKind | undefined = undefined;
+	private _lastPrewarmTokens: number | undefined = undefined;
+	private _lastPrewarmDurationMs: number | undefined = undefined;
+	private _lastPrewarmSeq = 0;
 	private _overflowRecoveryAttempted = false;
 
 	// Branch summarization state
@@ -3033,17 +3052,59 @@ export class AgentSession {
 	// Compaction
 	// =========================================================================
 
-	/**
-	 * Immediately abort any in-flight idle background compaction staging or post-stage KV pre-warm
-	 * without discarding an already-completed staged checkpoint. Called synchronously when user input
-	 * or a new turn begins.
-	 */
-	abortBackgroundCompaction(): void {
+	private _cancelPendingPrewarmTimer(): void {
 		if (this._bgPrewarmTimer) {
 			clearTimeout(this._bgPrewarmTimer);
 			this._bgPrewarmTimer = undefined;
 		}
+		if (this._bgPrewarmTimerResolve) {
+			const resolve = this._bgPrewarmTimerResolve;
+			this._bgPrewarmTimerResolve = undefined;
+			resolve(false);
+		}
+	}
+
+	private _recordPrewarmDiag(
+		source: PrewarmTriggerSource,
+		outcome: PrewarmOutcomeKind,
+		tokens: number,
+		durationMs: number,
+	): void {
+		this._lastPrewarmSource = source;
+		this._lastPrewarmOutcome = outcome;
+		this._lastPrewarmTokens = tokens;
+		this._lastPrewarmDurationMs = Math.max(0, durationMs);
+		this._lastPrewarmSeq += 1;
+	}
+
+	private _recordStageAbortDiag(reason: BackgroundStageAbortReason, durationMs: number): void {
+		this._lastStageAbortReason = reason;
+		this._lastStageDurationMs = Math.max(0, durationMs);
+		this._lastStageAbortSeq += 1;
+	}
+
+	/**
+	 * Immediately abort any in-flight idle background compaction staging or KV pre-warm
+	 * without discarding an already-completed staged checkpoint. Called synchronously when user input
+	 * or a new turn begins.
+	 */
+	abortBackgroundCompaction(reason: BackgroundStageAbortReason = "user_input"): void {
+		this._pendingAbortReason = reason;
+		this._cancelPendingPrewarmTimer();
+		if (reason === "config_change") {
+			this._stagedPrewarmed = false;
+			this._stagedPrewarmedHeadId = undefined;
+		}
 		if (this._bgPrewarmAbortController) {
+			if (this._activePrewarmMeta && !this._activePrewarmMeta.abortedRecorded) {
+				this._activePrewarmMeta.abortedRecorded = true;
+				this._recordPrewarmDiag(
+					this._activePrewarmMeta.source,
+					"aborted",
+					this._activePrewarmMeta.estTokens,
+					Date.now() - this._activePrewarmMeta.startedAt,
+				);
+			}
 			this._bgPrewarmAbortController.abort();
 			this._bgPrewarmAbortController = undefined;
 		}
@@ -3057,13 +3118,16 @@ export class AgentSession {
 	 * Abort any in-flight background staging AND discard any cached staged checkpoint.
 	 * Called whenever branch history is mutated by compaction, tree navigation, or session disposal.
 	 */
-	clearStagedCompaction(): void {
-		this.abortBackgroundCompaction();
+	clearStagedCompaction(reason: BackgroundStageAbortReason = "shutdown"): void {
+		this.abortBackgroundCompaction(reason);
 		this._stagedCompaction = undefined;
 		this._stagedPrewarmed = false;
+		this._stagedPrewarmedHeadId = undefined;
+		this._lastStageAbortReason = undefined;
+		this._lastStageDurationMs = undefined;
 	}
 
-	/** Read-only status of idle background compaction staging. */
+	/** Read-only status of idle background compaction staging and KV pre-warming. */
 	getStagedCompactionStatus(): {
 		staged: boolean;
 		inFlight: boolean;
@@ -3072,22 +3136,43 @@ export class AgentSession {
 		firstKeptEntryId?: string;
 		summarizedEntries?: number;
 		tokensAtStage?: number;
+		lastStageAbortReason?: BackgroundStageAbortReason;
+		lastStageDurationMs?: number;
+		lastStageAbortSeq?: number;
+		lastPrewarmSource?: PrewarmTriggerSource;
+		lastPrewarmOutcome?: PrewarmOutcomeKind;
+		lastPrewarmTokens?: number;
+		lastPrewarmDurationMs?: number;
+		lastPrewarmSeq?: number;
 	} {
+		const currentHeadId = this.sessionManager.getBranch().at(-1)?.id;
+		const exactHeadPrewarmed =
+			this._stagedPrewarmed &&
+			this._stagedPrewarmedHeadId !== undefined &&
+			this._stagedPrewarmedHeadId === currentHeadId;
 		return {
 			staged: this._stagedCompaction !== undefined,
 			inFlight: this._bgCompactionAbortController !== undefined,
-			prewarmed: this._stagedPrewarmed,
+			prewarmed: exactHeadPrewarmed,
 			prewarmInFlight: this._bgPrewarmAbortController !== undefined,
 			firstKeptEntryId: this._stagedCompaction?.firstKeptEntryId,
 			summarizedEntries: this._stagedCompaction?.summarizedEntryIds.length,
 			tokensAtStage: this._stagedCompaction?.tokensAtStage,
+			lastStageAbortReason: this._lastStageAbortReason,
+			lastStageDurationMs: this._lastStageDurationMs,
+			lastStageAbortSeq: this._lastStageAbortSeq,
+			lastPrewarmSource: this._lastPrewarmSource,
+			lastPrewarmOutcome: this._lastPrewarmOutcome,
+			lastPrewarmTokens: this._lastPrewarmTokens,
+			lastPrewarmDurationMs: this._lastPrewarmDurationMs,
+			lastPrewarmSeq: this._lastPrewarmSeq,
 		};
 	}
 
 	/**
 	 * Project messages through `this.agent.transformContext` (`context` hooks, hidden tool filters,
 	 * and `before_agent_start` forced system prompt overrides like `~/.pi/agent/porkipi-system-prompt.json`)
-	 * so PGX prefix-forked compaction and post-stage KV pre-warms share a 100% bit-identical token-0..N
+	 * so PGX prefix-forked compaction and KV pre-warms share a 100% bit-identical token-0..N
 	 * header and transcript prefix with live turns.
 	 */
 	private async _projectMessagesForLiveKv(
@@ -3111,16 +3196,133 @@ export class AgentSession {
 		allowDuringToolExecution = false,
 	): void {
 		if (!isPgxPrefixForkModel(selectedModel)) return;
-		if (this._bgPrewarmTimer) {
-			clearTimeout(this._bgPrewarmTimer);
-			this._bgPrewarmTimer = undefined;
-		}
+		this._cancelPendingPrewarmTimer();
 		this._bgPrewarmTimer = setTimeout(() => {
 			this._bgPrewarmTimer = undefined;
 			void this._runPostStagePrewarm(candidate, selectedModel, allowDuringToolExecution);
 		}, delayMs);
 		if (typeof this._bgPrewarmTimer.unref === "function") {
 			this._bgPrewarmTimer.unref();
+		}
+	}
+
+	/**
+	 * Schedule an idle PGX KV pre-warm of the current live projected session prefix
+	 * (used on `session_start` for resumed sessions and right after foreground/default compaction).
+	 * Resolves `true` if the KV prefix was parked, or `false` if skipped/aborted.
+	 */
+	prewarmLivePrefix(options?: LivePrewarmOptions): Promise<boolean> {
+		const selectedModel = this.model;
+		if (!selectedModel || !isPgxPrefixForkModel(selectedModel)) {
+			return Promise.resolve(false);
+		}
+		const source = options?.source ?? "session_resume";
+		const delayMs = Math.max(0, options?.delayMs ?? 650);
+		this._cancelPendingPrewarmTimer();
+		return new Promise<boolean>((resolve) => {
+			this._bgPrewarmTimerResolve = resolve;
+			this._bgPrewarmTimer = setTimeout(() => {
+				this._bgPrewarmTimer = undefined;
+				this._bgPrewarmTimerResolve = undefined;
+				void this._runLivePrefixPrewarm(source, selectedModel).then(resolve, () => resolve(false));
+			}, delayMs);
+			if (typeof this._bgPrewarmTimer.unref === "function") {
+				this._bgPrewarmTimer.unref();
+			}
+		});
+	}
+
+	private async _runLivePrefixPrewarm(
+		source: "post_compact" | "session_resume",
+		selectedModel: Model<any>,
+	): Promise<boolean> {
+		if (
+			!this.isIdle ||
+			this.pendingMessageCount > 0 ||
+			this._promptPreflightCount > 0 ||
+			this.isCompacting ||
+			this._bgCompactionAbortController !== undefined ||
+			this._bgPrewarmAbortController !== undefined
+		) {
+			return false;
+		}
+		if (!isPgxPrefixForkModel(selectedModel)) return false;
+
+		const rawMessages = this.sessionManager.buildSessionProjection().messages;
+		if (!rawMessages || rawMessages.length < 2 || rawMessages[0]?.role !== "system") {
+			return false;
+		}
+
+		const startedAt = Date.now();
+		let estTokens = estimateMessagesTokens(rawMessages);
+		const prewarmMeta = { source, estTokens, startedAt, abortedRecorded: false };
+		const abortController = new AbortController();
+		this._bgPrewarmAbortController = abortController;
+		this._activePrewarmMeta = prewarmMeta;
+		const recordIfNotRecorded = (outcome: PrewarmOutcomeKind) => {
+			if (prewarmMeta.abortedRecorded) return;
+			prewarmMeta.abortedRecorded = true;
+			this._recordPrewarmDiag(source, outcome, prewarmMeta.estTokens, Date.now() - startedAt);
+		};
+		try {
+			const prewarmMessages = await this._projectMessagesForLiveKv(rawMessages, abortController.signal);
+			if (!prewarmMessages || prewarmMessages.length < 2 || prewarmMessages[0]?.role !== "system") {
+				return false;
+			}
+			estTokens = estimateMessagesTokens(prewarmMessages);
+			prewarmMeta.estTokens = estTokens;
+			const request = await this._getSummarizationRequestAuth(selectedModel, abortController.signal);
+			if (
+				abortController.signal.aborted ||
+				!this.isIdle ||
+				this.pendingMessageCount > 0 ||
+				this.isCompacting ||
+				!isPgxPrefixForkModel(request.model)
+			) {
+				if (abortController.signal.aborted) {
+					recordIfNotRecorded("aborted");
+				}
+				return false;
+			}
+			const prewarmHeaders: Record<string, string> = {
+				...(request.headers ?? {}),
+				"X-PorkiPi-Prewarm": "1",
+				"X-PorkiPi-Compaction-Fork": "1",
+				"X-PorkiPi-Session-Effort": resolveSessionEffortHeader(request.model, this.thinkingLevel),
+			};
+			await completeSummarization(
+				request.model,
+				normalizeContext({ messages: convertToLlm(prewarmMessages) }),
+				{
+					signal: abortController.signal,
+					apiKey: request.apiKey,
+					headers: prewarmHeaders,
+					env: request.env,
+					temperature: 0,
+					samplingParams: { ...(request.model.samplingParams ?? {}), temperature: 0 },
+					maxTokens: 1,
+					toolChoice: "none",
+				},
+				this.agent.streamFunction,
+				{ enabled: false, maxRetries: 0, baseDelayMs: 0 },
+				undefined,
+			);
+			if (abortController.signal.aborted) {
+				recordIfNotRecorded("aborted");
+				return false;
+			}
+			recordIfNotRecorded("parked");
+			return true;
+		} catch {
+			recordIfNotRecorded(abortController.signal.aborted ? "aborted" : "error");
+			return false;
+		} finally {
+			if (this._activePrewarmMeta === prewarmMeta) {
+				this._activePrewarmMeta = undefined;
+			}
+			if (this._bgPrewarmAbortController === abortController) {
+				this._bgPrewarmAbortController = undefined;
+			}
 		}
 	}
 
@@ -3142,14 +3344,27 @@ export class AgentSession {
 		}
 		if (!isPgxPrefixForkModel(selectedModel)) return false;
 
-		const rawPrewarmMessages = buildPostStagePrewarmMessages(this.sessionManager.getBranch(), candidate);
+		const branchSnapshot = this.sessionManager.getBranch();
+		const headIdAtPrewarm = branchSnapshot[branchSnapshot.length - 1]?.id;
+		const rawPrewarmMessages = buildPostStagePrewarmMessages(branchSnapshot, candidate);
 		if (!rawPrewarmMessages || rawPrewarmMessages.length < 2) return false;
 
+		const startedAt = Date.now();
+		let estTokens = estimateMessagesTokens(rawPrewarmMessages);
+		const prewarmMeta = { source: "post_stage" as const, estTokens, startedAt, abortedRecorded: false };
 		const abortController = new AbortController();
 		this._bgPrewarmAbortController = abortController;
+		this._activePrewarmMeta = prewarmMeta;
+		const recordIfNotRecorded = (outcome: PrewarmOutcomeKind) => {
+			if (prewarmMeta.abortedRecorded) return;
+			prewarmMeta.abortedRecorded = true;
+			this._recordPrewarmDiag("post_stage", outcome, prewarmMeta.estTokens, Date.now() - startedAt);
+		};
 		try {
 			const prewarmMessages = await this._projectMessagesForLiveKv(rawPrewarmMessages, abortController.signal);
 			if (!prewarmMessages || prewarmMessages.length < 2) return false;
+			estTokens = estimateMessagesTokens(prewarmMessages);
+			prewarmMeta.estTokens = estTokens;
 			const request = await this._getSummarizationRequestAuth(selectedModel, abortController.signal);
 			if (
 				abortController.signal.aborted ||
@@ -3159,6 +3374,9 @@ export class AgentSession {
 				this.isCompacting ||
 				!isPgxPrefixForkModel(request.model)
 			) {
+				if (abortController.signal.aborted || this._stagedCompaction !== candidate) {
+					recordIfNotRecorded("aborted");
+				}
 				return false;
 			}
 			const prewarmHeaders: Record<string, string> = {
@@ -3185,13 +3403,20 @@ export class AgentSession {
 				undefined,
 			);
 			if (abortController.signal.aborted || this._stagedCompaction !== candidate) {
+				recordIfNotRecorded("aborted");
 				return false;
 			}
 			this._stagedPrewarmed = true;
+			this._stagedPrewarmedHeadId = headIdAtPrewarm;
+			recordIfNotRecorded("parked");
 			return true;
 		} catch {
+			recordIfNotRecorded(abortController.signal.aborted ? "aborted" : "error");
 			return false;
 		} finally {
+			if (this._activePrewarmMeta === prewarmMeta) {
+				this._activePrewarmMeta = undefined;
+			}
 			if (this._bgPrewarmAbortController === abortController) {
 				this._bgPrewarmAbortController = undefined;
 			}
@@ -3231,11 +3456,16 @@ export class AgentSession {
 			return false;
 		}
 		if (plan === "already_fresh") {
-			// If an earlier post-stage KV pre-warm was interrupted by a keystroke or quick tool exit,
-			// resume pre-warming the already-fresh staged branch during this idle / tool-downtime window.
+			// If an earlier post-stage KV pre-warm was interrupted, invalidated by config change, or new delta turns
+			// appended after pre-warming, extend/resume pre-warming the staged branch during this idle / tool-downtime window.
+			const currentHeadId = pathEntries[pathEntries.length - 1]?.id;
+			const exactPrewarmed =
+				this._stagedPrewarmed &&
+				this._stagedPrewarmedHeadId !== undefined &&
+				this._stagedPrewarmedHeadId === currentHeadId;
 			if (
 				this._stagedCompaction &&
-				!this._stagedPrewarmed &&
+				!exactPrewarmed &&
 				!this._bgPrewarmAbortController &&
 				!this._bgPrewarmTimer &&
 				isPgxPrefixForkModel(model)
@@ -3250,6 +3480,9 @@ export class AgentSession {
 			return false;
 		}
 
+		const startedAt = Date.now();
+		this._pendingAbortReason = undefined;
+		this._lastStageAbortReason = undefined;
 		const abortController = new AbortController();
 		this._bgCompactionAbortController = abortController;
 		try {
@@ -3266,6 +3499,10 @@ export class AgentSession {
 				(!this.isIdle && !allowDuringToolExecution) ||
 				this.pendingMessageCount > 0
 			) {
+				this._recordStageAbortDiag(
+					this._pendingAbortReason ?? (this.pendingMessageCount > 0 ? "user_input" : "turn_start"),
+					Date.now() - startedAt,
+				);
 				return false;
 			}
 			const result = await compact(
@@ -3289,16 +3526,25 @@ export class AgentSession {
 				this.pendingMessageCount > 0 ||
 				this.isCompacting
 			) {
+				this._recordStageAbortDiag(
+					this._pendingAbortReason ??
+						(this.isCompacting ? "compact_start" : this.pendingMessageCount > 0 ? "user_input" : "turn_start"),
+					Date.now() - startedAt,
+				);
 				return false;
 			}
 			const candidate = buildStagedCompactionCheckpoint(plan, result);
 			// Verify the branch prefix did not diverge while the background LLM call was running.
 			const currentBranch = this.sessionManager.getBranch();
 			if (!resolveCompactionWithStage(currentBranch, settings, candidate, maxInstantDelta)) {
+				this._recordStageAbortDiag("branch_diverged", Date.now() - startedAt);
 				return false;
 			}
 			this._stagedCompaction = candidate;
 			this._stagedPrewarmed = false;
+			this._stagedPrewarmedHeadId = undefined;
+			this._lastStageAbortReason = undefined;
+			this._lastStageDurationMs = Date.now() - startedAt;
 			this._schedulePostStagePrewarm(
 				candidate,
 				request.model,
@@ -3307,7 +3553,11 @@ export class AgentSession {
 			);
 			return true;
 		} catch {
-			// Background staging is purely opportunistic: aborts and transient errors stay completely silent.
+			// Background staging is purely opportunistic: aborts and transient errors stay completely silent to UI.
+			this._recordStageAbortDiag(
+				abortController.signal.aborted ? (this._pendingAbortReason ?? "user_input") : "error",
+				Date.now() - startedAt,
+			);
 			return false;
 		} finally {
 			if (this._bgCompactionAbortController === abortController) {
@@ -3324,22 +3574,37 @@ export class AgentSession {
 		signal: AbortSignal,
 		reason: "manual" | "threshold" | "overflow",
 	): Promise<CompactionResult> {
-		this.abortBackgroundCompaction();
+		const wasStagedPrewarmed = this._stagedPrewarmed;
+		const wasStagedPrewarmedHeadId = this._stagedPrewarmedHeadId;
+		const hasCustomInstructions = Boolean(customInstructions?.trim());
+		this.abortBackgroundCompaction("compact_start");
 		let effectivePreparation = preparation;
-		if (!customInstructions && this._stagedCompaction) {
+		let stageResolution: CompactionStageResolutionKind = "no_stage";
+		let prewarmedAtSwap = false;
+		if (hasCustomInstructions && this._stagedCompaction) {
+			stageResolution = "custom_instructions";
+		} else if (!hasCustomInstructions && this._stagedCompaction) {
 			// Overflow recovery must always shrink to the fresh cut point (never take an instant swap
 			// that could retain a large post-stage tail), while still reusing staged summary as a delta base.
 			const maxInstantDelta = reason === "overflow" ? -1 : computeMaxInstantStagedDeltaTokens(model.contextWindow);
+			const currentBranch = this.sessionManager.getBranch();
+			const currentHeadId = currentBranch[currentBranch.length - 1]?.id;
 			const stagedResolution = resolveCompactionWithStage(
-				this.sessionManager.getBranch(),
+				currentBranch,
 				preparation.settings,
 				this._stagedCompaction,
 				maxInstantDelta,
 			);
 			if (!stagedResolution) {
 				// Branch diverged; discard stale checkpoint.
+				stageResolution = "diverged";
 				this._stagedCompaction = undefined;
 			} else if (stagedResolution.kind === "instant") {
+				stageResolution = "instant";
+				prewarmedAtSwap =
+					wasStagedPrewarmed &&
+					wasStagedPrewarmedHeadId !== undefined &&
+					wasStagedPrewarmedHeadId === currentHeadId;
 				if (this._extensionRunner.hasHandlers("session_compact_progress") && !signal.aborted) {
 					await this._extensionRunner
 						.emit({
@@ -3358,8 +3623,13 @@ export class AgentSession {
 						})
 						.catch(() => {});
 				}
-				return stagedResolution.result;
+				return {
+					...stagedResolution.result,
+					stageResolution,
+					prewarmedAtSwap,
+				};
 			} else {
+				stageResolution = "delta_plan";
 				effectivePreparation = stagedResolution.plan.preparation;
 			}
 		}
@@ -3505,7 +3775,11 @@ export class AgentSession {
 				})
 				.catch(() => {});
 		}
-		return result;
+		return {
+			...result,
+			stageResolution,
+			prewarmedAtSwap: false,
+		};
 	}
 
 	private _clearManualCompactionState(): void {
@@ -3583,6 +3857,8 @@ export class AgentSession {
 			let tokensBefore: number;
 			let usage: Usage | undefined;
 			let details: unknown;
+			let stageResolution: CompactionStageResolutionKind;
+			let prewarmedAtSwap = false;
 
 			if (extensionCompaction) {
 				// Extension provided compaction content
@@ -3591,6 +3867,7 @@ export class AgentSession {
 				tokensBefore = extensionCompaction.tokensBefore;
 				usage = extensionCompaction.usage;
 				details = extensionCompaction.details;
+				stageResolution = "extension";
 			} else {
 				// Shared default summary generator, also used by automatic compaction.
 				const result = await this._runDefaultCompaction(
@@ -3605,13 +3882,15 @@ export class AgentSession {
 				tokensBefore = result.tokensBefore;
 				usage = result.usage;
 				details = result.details;
+				stageResolution = result.stageResolution ?? "no_stage";
+				prewarmedAtSwap = Boolean(result.prewarmedAtSwap);
 			}
 
 			if (this._compactionAbortController.signal.aborted) {
 				throw new Error("Compaction cancelled");
 			}
 
-			this.clearStagedCompaction();
+			this.clearStagedCompaction("compact_start");
 			this.sessionManager.appendCompaction(summary, firstKeptEntryId, tokensBefore, details, fromExtension, usage);
 			const newEntries = this.sessionManager.getEntries();
 			this._refreshFinalizedContext();
@@ -3622,6 +3901,12 @@ export class AgentSession {
 				| CompactionEntry
 				| undefined;
 
+			const willSchedulePrewarm =
+				!prewarmedAtSwap &&
+				isPgxPrefixForkModel(model) &&
+				this.pendingMessageCount === 0 &&
+				!this.agent.hasQueuedMessages();
+
 			if (this._extensionRunner && savedCompactionEntry) {
 				await this._extensionRunner.emit({
 					type: "session_compact",
@@ -3629,6 +3914,9 @@ export class AgentSession {
 					fromExtension,
 					reason: "manual",
 					willRetry: false,
+					stageResolution,
+					prewarmedAtSwap,
+					prewarmScheduled: willSchedulePrewarm,
 				});
 			}
 
@@ -3639,6 +3927,8 @@ export class AgentSession {
 				estimatedTokensAfter,
 				usage,
 				details,
+				stageResolution,
+				prewarmedAtSwap,
 			};
 			// compaction_end listeners may submit queued prompts, so expose idle state before notifying them.
 			this._clearManualCompactionState();
@@ -3649,6 +3939,9 @@ export class AgentSession {
 				aborted: false,
 				willRetry: false,
 			});
+			if (willSchedulePrewarm && this.isIdle && this.pendingMessageCount === 0 && !this.agent.hasQueuedMessages()) {
+				void this.prewarmLivePrefix({ delayMs: 650, source: "post_compact" });
+			}
 			return compactionResult;
 		} catch (error) {
 			const message = error instanceof Error ? error.message : String(error);
@@ -3778,7 +4071,7 @@ export class AgentSession {
 			// Case 2: the response completed successfully. Compact, but do not retry because
 			// agent.continue() cannot continue from a completed assistant response.
 			if (!willRetry) {
-				return await this._runAutoCompaction("overflow", false);
+				return await this._runAutoCompaction("overflow", false, skipAbortedCheck);
 			}
 
 			if (this._overflowRecoveryAttempted) {
@@ -3844,7 +4137,7 @@ export class AgentSession {
 			contextTokens = directContextTokens;
 		}
 		if (shouldCompact(contextTokens, contextWindow, settings)) {
-			return await this._runAutoCompaction("threshold", false);
+			return await this._runAutoCompaction("threshold", false, skipAbortedCheck);
 		}
 		return false;
 	}
@@ -3857,9 +4150,14 @@ export class AgentSession {
 	 *
 	 * @param reason Automatic trigger selected by `_checkCompaction()`
 	 * @param willRetry Whether to continue the interrupted turn after overflow compaction
+	 * @param allowPostCompactPrewarm True only on post-run settlement (false on pre-request compaction paths)
 	 * @returns Whether the post-run loop should call `agent.continue()`
 	 */
-	private async _runAutoCompaction(reason: "overflow" | "threshold", willRetry: boolean): Promise<boolean> {
+	private async _runAutoCompaction(
+		reason: "overflow" | "threshold",
+		willRetry: boolean,
+		allowPostCompactPrewarm = false,
+	): Promise<boolean> {
 		const model = this.model;
 		const settings = this.settingsManager.getCompactionSettings(model);
 		let abortController: AbortController | undefined;
@@ -3914,6 +4212,8 @@ export class AgentSession {
 			let tokensBefore: number;
 			let usage: Usage | undefined;
 			let details: unknown;
+			let stageResolution: CompactionStageResolutionKind;
+			let prewarmedAtSwap = false;
 
 			if (extensionCompaction) {
 				// Extension provided compaction content
@@ -3922,6 +4222,7 @@ export class AgentSession {
 				tokensBefore = extensionCompaction.tokensBefore;
 				usage = extensionCompaction.usage;
 				details = extensionCompaction.details;
+				stageResolution = "extension";
 			} else {
 				// Shared default summary generator, also used by manual compaction.
 				const compactResult = await this._runDefaultCompaction(
@@ -3936,10 +4237,12 @@ export class AgentSession {
 				tokensBefore = compactResult.tokensBefore;
 				usage = compactResult.usage;
 				details = compactResult.details;
+				stageResolution = compactResult.stageResolution ?? "no_stage";
+				prewarmedAtSwap = Boolean(compactResult.prewarmedAtSwap);
 			}
 			abortController.signal.throwIfAborted();
 
-			this.clearStagedCompaction();
+			this.clearStagedCompaction("compact_start");
 			this.sessionManager.appendCompaction(summary, firstKeptEntryId, tokensBefore, details, fromExtension, usage);
 			const newEntries = this.sessionManager.getEntries();
 			this._refreshFinalizedContext();
@@ -3950,6 +4253,15 @@ export class AgentSession {
 				| CompactionEntry
 				| undefined;
 
+			const hasQueued = this.agent.hasQueuedMessages();
+			const willSchedulePrewarm =
+				allowPostCompactPrewarm &&
+				!willRetry &&
+				!hasQueued &&
+				!prewarmedAtSwap &&
+				isPgxPrefixForkModel(model) &&
+				this.pendingMessageCount === 0;
+
 			if (this._extensionRunner && savedCompactionEntry) {
 				await this._extensionRunner.emit({
 					type: "session_compact",
@@ -3957,6 +4269,9 @@ export class AgentSession {
 					fromExtension,
 					reason,
 					willRetry,
+					stageResolution,
+					prewarmedAtSwap,
+					prewarmScheduled: willSchedulePrewarm,
 				});
 			}
 
@@ -3967,6 +4282,8 @@ export class AgentSession {
 				estimatedTokensAfter,
 				usage,
 				details,
+				stageResolution,
+				prewarmedAtSwap,
 			};
 			this._emit({ type: "compaction_end", reason, result, aborted: false, willRetry });
 
@@ -3974,7 +4291,11 @@ export class AgentSession {
 
 			// Auto-compaction can complete while follow-up/steering/custom messages are waiting.
 			// Continue once so queued messages are delivered.
-			return this.agent.hasQueuedMessages();
+			const stillHasQueued = this.agent.hasQueuedMessages();
+			if (willSchedulePrewarm && !stillHasQueued && this.pendingMessageCount === 0) {
+				void this.prewarmLivePrefix({ delayMs: 650, source: "post_compact" });
+			}
+			return stillHasQueued;
 		} catch (error) {
 			const message = error instanceof Error ? error.message : "compaction failed";
 			const aborted = abortController?.signal.aborted === true || cancelledByExtension;
@@ -4234,7 +4555,8 @@ export class AgentSession {
 					})();
 				},
 				stageBackgroundCompaction: (options) => this.stageBackgroundCompaction(options),
-				abortBackgroundCompaction: () => this.abortBackgroundCompaction(),
+				abortBackgroundCompaction: (reason) => this.abortBackgroundCompaction(reason),
+				prewarmLivePrefix: (options) => this.prewarmLivePrefix(options),
 				getStagedCompactionStatus: () => this.getStagedCompactionStatus(),
 				getSystemPrompt: () => this.systemPrompt,
 				getSystemPromptOptions: () => this._currentBaseSystemPromptOptions(),

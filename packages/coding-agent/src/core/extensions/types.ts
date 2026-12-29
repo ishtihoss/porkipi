@@ -59,7 +59,7 @@ import type { Static, TSchema } from "typebox";
 import type { Theme } from "../../modes/interactive/theme/theme.ts";
 import type { BashResult } from "../bash-executor.ts";
 import type { CacheWarmingDecisionEvent, CacheWarmingDecisionEventResult } from "../cache-warmer.ts";
-import type { CompactionPreparation, CompactionResult } from "../compaction/index.ts";
+import type { CompactionPreparation, CompactionResult, CompactionStageResolutionKind } from "../compaction/index.ts";
 import type { EventBus } from "../event-bus.ts";
 import type { ExecOptions, ExecResult } from "../exec.ts";
 import type { ReadonlyFooterDataProvider } from "../footer-data-provider.ts";
@@ -342,6 +342,26 @@ export interface ContextUsage {
 	percent: number | null;
 }
 
+export type BackgroundStageAbortReason =
+	| "user_input"
+	| "tool_exit"
+	| "turn_start"
+	| "compact_start"
+	| "tree_navigate"
+	| "config_change"
+	| "shutdown"
+	| "branch_diverged"
+	| "error";
+
+export type PrewarmTriggerSource = "post_stage" | "post_compact" | "session_resume";
+
+export type PrewarmOutcomeKind = "parked" | "aborted" | "error";
+
+export interface LivePrewarmOptions {
+	delayMs?: number;
+	source?: "post_compact" | "session_resume";
+}
+
 export interface StagedCompactionStatus {
 	staged: boolean;
 	inFlight: boolean;
@@ -350,6 +370,14 @@ export interface StagedCompactionStatus {
 	firstKeptEntryId?: string;
 	summarizedEntries?: number;
 	tokensAtStage?: number;
+	lastStageAbortReason?: BackgroundStageAbortReason;
+	lastStageDurationMs?: number;
+	lastStageAbortSeq?: number;
+	lastPrewarmSource?: PrewarmTriggerSource;
+	lastPrewarmOutcome?: PrewarmOutcomeKind;
+	lastPrewarmTokens?: number;
+	lastPrewarmDurationMs?: number;
+	lastPrewarmSeq?: number;
 }
 
 export interface CompactOptions {
@@ -403,8 +431,10 @@ export interface ExtensionContext {
 	compact(options?: CompactOptions): void;
 	/** Silently pre-stage older turns in the background while idle or during long local tool executions. */
 	stageBackgroundCompaction?(options?: { allowDuringToolExecution?: boolean }): Promise<boolean>;
-	/** Immediately abort any in-flight background compaction staging without discarding completed stages. */
-	abortBackgroundCompaction?(): void;
+	/** Immediately abort any in-flight background compaction staging or KV pre-warm without discarding completed stages. */
+	abortBackgroundCompaction?(reason?: BackgroundStageAbortReason): void;
+	/** Schedule an idle KV pre-warm of the live projected session prefix (e.g. on resumed session start or post-compaction). */
+	prewarmLivePrefix?(options?: LivePrewarmOptions): Promise<boolean>;
 	/** Inspect current background compaction staging status. */
 	getStagedCompactionStatus?(): StagedCompactionStatus;
 	/** Get the current effective system prompt. */
@@ -890,6 +920,12 @@ export interface SessionCompactEvent {
 	reason: "manual" | "threshold" | "overflow";
 	/** True when the aborted turn is retried after this compaction (overflow recovery) */
 	willRetry: boolean;
+	/** How background staged compaction resolved when this compaction ran. */
+	stageResolution?: CompactionStageResolutionKind;
+	/** True when an exact post-stage KV pre-warm was already parked in unified RAM at swap time. */
+	prewarmedAtSwap?: boolean;
+	/** True when AgentSession will schedule an idle post-compaction KV pre-warm after settlement. */
+	prewarmScheduled?: boolean;
 }
 
 /** Fired after context compaction fails or is aborted */
@@ -2328,7 +2364,8 @@ export interface ExtensionContextActions {
 	getContextUsage: () => ContextUsage | undefined;
 	compact: (options?: CompactOptions) => void;
 	stageBackgroundCompaction?: (options?: { allowDuringToolExecution?: boolean }) => Promise<boolean>;
-	abortBackgroundCompaction?: () => void;
+	abortBackgroundCompaction?: (reason?: BackgroundStageAbortReason) => void;
+	prewarmLivePrefix?: (options?: LivePrewarmOptions) => Promise<boolean>;
 	getStagedCompactionStatus?: () => StagedCompactionStatus;
 	getSystemPrompt: () => string;
 	getSystemPromptOptions?: () => BuildSystemPromptOptions;

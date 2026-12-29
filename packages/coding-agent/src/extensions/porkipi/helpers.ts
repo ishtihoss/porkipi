@@ -7,7 +7,7 @@ import type { ThinkingLevel } from "@earendil-works/pi-agent-core";
 
 export type WatchdogMode = "warn" | "auto" | "off";
 
-export const PORKIPI_VERSION = "0.1.2";
+export const PORKIPI_VERSION = "0.1.3";
 export const PORKIPI_GITHUB_RELEASES_API = "https://api.github.com/repos/ishtihoss/porkipi/releases/latest";
 
 /**
@@ -2264,4 +2264,161 @@ export function formatTurnSummaryLine(m: TurnMetrics): string {
 		}
 	}
 	return parts.join(" · ") || "Turn completed";
+}
+
+// ============================================================================
+// Phase 1 Live Workspace Retrieval Sync Helpers (PGX mengine Tier-2 REST)
+// ============================================================================
+
+const RETRIEVAL_INDEX_EXTENSIONS = new Set([
+	".ts",
+	".tsx",
+	".js",
+	".jsx",
+	".mjs",
+	".cjs",
+	".py",
+	".c",
+	".cc",
+	".cpp",
+	".cxx",
+	".h",
+	".hh",
+	".hpp",
+	".cu",
+	".cuh",
+	".rs",
+	".go",
+	".java",
+	".kt",
+	".swift",
+	".sh",
+	".bash",
+	".zsh",
+	".json",
+	".yaml",
+	".yml",
+	".toml",
+	".sql",
+	".md",
+	".cmake",
+	".txt",
+]);
+
+const RETRIEVAL_INDEX_BASENAMES = new Set(["Makefile", "CMakeLists.txt", "Dockerfile"]);
+
+const RETRIEVAL_SKIP_SEGMENTS = [
+	"node_modules/",
+	".git/",
+	"dist/",
+	"build/",
+	"target/",
+	".next/",
+	"vendor/",
+	"__pycache__/",
+	"coverage/",
+	".venv/",
+	"venv/",
+];
+
+const RETRIEVAL_SKIP_SUFFIXES = [
+	"package-lock.json",
+	"yarn.lock",
+	"pnpm-lock.yaml",
+	"Cargo.lock",
+	".min.js",
+	".min.css",
+	".map",
+];
+
+export const RETRIEVAL_MAX_FILE_BYTES = 256 * 1024;
+
+export interface RetrievalFileStamp {
+	mtimeMs: number;
+	size: number;
+}
+
+/**
+ * Whether `model` targets a local/PGX Muse/Glimmer `mengine` endpoint supporting
+ * live Tier-2 workspace indexing via `POST /v1/retrieval/sync`.
+ */
+export function isRetrievalSyncEligibleModel(
+	model: { provider?: string; api?: string; id?: string; baseUrl?: string } | undefined,
+): boolean {
+	if (!model || model.api !== "openai-completions" || !model.baseUrl) return false;
+	const id = (model.id ?? "").toLowerCase();
+	if (!id.includes("muse") && !id.includes("glimmer")) return false;
+	if (model.provider === "pgx") return true;
+	try {
+		const host = new URL(model.baseUrl).hostname.toLowerCase();
+		if (
+			host === "localhost" ||
+			host === "127.0.0.1" ||
+			host === "::1" ||
+			host === "[::1]" ||
+			host.endsWith(".local") ||
+			host.startsWith("10.") ||
+			host.startsWith("192.168.")
+		) {
+			return true;
+		}
+		const match172 = /^172\.(\d+)\./.exec(host);
+		if (match172) {
+			const octet = Number.parseInt(match172[1], 10);
+			if (octet >= 16 && octet <= 31) return true;
+		}
+		return false;
+	} catch {
+		return false;
+	}
+}
+
+/** Resolve `<baseUrl>/retrieval/sync` (normalizing trailing slashes and `/v1`). */
+export function resolveRetrievalSyncUrl(baseUrl: string | undefined): string | undefined {
+	if (!baseUrl) return undefined;
+	const trimmed = baseUrl.replace(/\/+$/, "");
+	if (!trimmed) return undefined;
+	return trimmed.endsWith("/v1") ? `${trimmed}/retrieval/sync` : `${trimmed}/v1/retrieval/sync`;
+}
+
+/** Decide whether a repo-relative path should be synced into PGX Tier-2 retrieval index. */
+export function shouldIndexRetrievalFile(relPath: string, sizeBytes?: number): boolean {
+	const normalized = relPath.replace(/\\/g, "/").replace(/^\.\//, "");
+	if (!normalized || normalized.startsWith("../")) return false;
+	if (sizeBytes !== undefined && (sizeBytes <= 0 || sizeBytes > RETRIEVAL_MAX_FILE_BYTES)) return false;
+	for (const seg of RETRIEVAL_SKIP_SEGMENTS) {
+		if (normalized.startsWith(seg) || normalized.includes(`/${seg}`)) return false;
+	}
+	const lower = normalized.toLowerCase();
+	for (const suf of RETRIEVAL_SKIP_SUFFIXES) {
+		if (lower.endsWith(suf.toLowerCase())) return false;
+	}
+	const baseName = normalized.split("/").pop() ?? normalized;
+	if (RETRIEVAL_INDEX_BASENAMES.has(baseName)) return true;
+	const dot = baseName.lastIndexOf(".");
+	if (dot < 0) return false;
+	return RETRIEVAL_INDEX_EXTENSIONS.has(baseName.slice(dot).toLowerCase());
+}
+
+/** Compute minimal changed/removed file delta between two workspace snapshots. */
+export function computeRetrievalSyncDelta(
+	previous: ReadonlyMap<string, RetrievalFileStamp>,
+	current: ReadonlyMap<string, RetrievalFileStamp>,
+): { changed: string[]; removed: string[] } {
+	const changed: string[] = [];
+	const removed: string[] = [];
+	for (const [path, stamp] of current) {
+		const prev = previous.get(path);
+		if (!prev || prev.mtimeMs !== stamp.mtimeMs || prev.size !== stamp.size) {
+			changed.push(path);
+		}
+	}
+	for (const path of previous.keys()) {
+		if (!current.has(path)) {
+			removed.push(path);
+		}
+	}
+	changed.sort();
+	removed.sort();
+	return { changed, removed };
 }

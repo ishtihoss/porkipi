@@ -24,7 +24,7 @@ import type {
 	Usage,
 } from "@earendil-works/pi-ai/compat";
 import { completeSimple } from "@earendil-works/pi-ai/compat";
-import { convertToLlm } from "../messages.ts";
+import { convertToLlm, createCompactionSummaryMessage } from "../messages.ts";
 import {
 	buildSessionProjection,
 	type CompactionEntry,
@@ -630,6 +630,38 @@ export function isLocalOpenAiSummarizationModel(model: Model<any>): boolean {
 	}
 }
 
+/**
+ * Whether `model` targets a local/PGX `mengine` Muse/Glimmer endpoint that supports
+ * Prefix-Aligned KV Forking (`X-PorkiPi-Compaction-Fork: 1`, `X-PorkiPi-Session-Effort`,
+ * `tool_choice: "none"` -> `to=user<|message|>` without mutating system-block effort/tools).
+ */
+export function isPgxPrefixForkModel(model: Model<any>): boolean {
+	if (model.api !== "openai-completions") return false;
+	const id = (model.id ?? "").toLowerCase();
+	if (!id.includes("muse") && !id.includes("glimmer")) return false;
+	return isLocalOpenAiSummarizationModel(model);
+}
+
+/** Map a PorkiPi `ThinkingLevel` to the wire `reasoning_effort` header sent in live sessions. */
+export function resolveSessionEffortHeader(model: Model<any>, sessionThinkingLevel?: ThinkingLevel): string {
+	const level = sessionThinkingLevel ?? "xhigh";
+	const mapped = model.thinkingLevelMap?.[level];
+	if (typeof mapped === "string" && mapped.length > 0) return mapped;
+	if (level === "off") return "none";
+	if (level === "minimal") return "low";
+	if (level === "max") return "xhigh";
+	return level;
+}
+
+export interface PrefixForkOptions {
+	/** Exact projected session prefix up through the compaction cut point, starting with SystemMessage. */
+	messages: AgentMessage[];
+	/** Live session thinking level so PGX preserves token-0..N system-header KV alignment. */
+	sessionThinkingLevel?: ThinkingLevel;
+	/** True when `messages` already contains the previous compaction summary message at the head. */
+	includesPreviousSummary?: boolean;
+}
+
 function createSummarizationOptions(
 	model: Model<any>,
 	apiKey: string | undefined,
@@ -758,35 +790,81 @@ export async function generateSummaryWithUsage(
 	retry?: RetryPolicy,
 	callbacks?: RetryCallbacks,
 	sessionId?: string,
+	prefixFork?: PrefixForkOptions,
 ): Promise<{ text: string; usage: Usage }> {
-	// Use update prompt if we have a previous summary, otherwise initial prompt
-	let basePrompt = previousSummary ? UPDATE_SUMMARIZATION_PROMPT : SUMMARIZATION_PROMPT;
-	if (customInstructions) {
-		basePrompt = `${basePrompt}\n\nAdditional focus: ${customInstructions}`;
+	const canUsePrefixFork =
+		isPgxPrefixForkModel(model) &&
+		prefixFork !== undefined &&
+		prefixFork.messages.length > 0 &&
+		getCurrentSystemMessage(prefixFork.messages) !== undefined &&
+		(!previousSummary || prefixFork.includesPreviousSummary === true);
+
+	let requestContext: TranscriptContext;
+	let requestHeaders = headers;
+	let forceNoTools = false;
+
+	if (canUsePrefixFork && prefixFork) {
+		let forkInstructions = previousSummary
+			? `The conversation above already begins with the previous checkpoint summary, followed by new messages to incorporate.\n\n${UPDATE_SUMMARIZATION_INSTRUCTIONS}`
+			: SUMMARIZATION_PROMPT;
+		if (customInstructions) {
+			forkInstructions = `${forkInstructions}\n\nAdditional focus: ${customInstructions}`;
+		}
+		const conciseBudgetDirective =
+			"Keep the entire checkpoint tight and high-signal (~150-240 words total across all sections; 1-3 crisp bullets per section, or '(none)' if empty). Always preserve exact file:line locations, numeric/port/memory constraints, hex/error sentinels, confirmed root causes, and explicitly rejected designs.";
+		const forkPromptText = `[COMPACTION CHECKPOINT REQUEST — DO NOT CONTINUE THE CONVERSATION OR CALL TOOLS]\n\n${SUMMARIZATION_SYSTEM_PROMPT}\n\n${forkInstructions}\n\n${conciseBudgetDirective}`;
+		const prefixLlmMessages = convertToLlm(prefixFork.messages);
+		requestContext = normalizeContext({
+			messages: [
+				...prefixLlmMessages,
+				{
+					role: "user",
+					content: [{ type: "text", text: forkPromptText }],
+					timestamp: Date.now(),
+				},
+			],
+		});
+		requestHeaders = {
+			...(headers ?? {}),
+			"X-PorkiPi-Compaction-Fork": "1",
+			"X-PorkiPi-Session-Effort": resolveSessionEffortHeader(model, prefixFork.sessionThinkingLevel),
+		};
+		forceNoTools = true;
+	} else {
+		// Use update prompt if we have a previous summary, otherwise initial prompt
+		let basePrompt = previousSummary ? UPDATE_SUMMARIZATION_PROMPT : SUMMARIZATION_PROMPT;
+		if (customInstructions) {
+			basePrompt = `${basePrompt}\n\nAdditional focus: ${customInstructions}`;
+		}
+
+		// Serialize conversation to text so model doesn't try to continue it
+		// Convert to LLM messages first (handles custom types like bashExecution, custom, etc.)
+		const llmMessages = convertToLlm(currentMessages);
+		const conversationText = serializeConversation(llmMessages);
+
+		// Build the prompt with conversation wrapped in tags
+		let promptText = `<conversation>\n${conversationText}\n</conversation>\n\n`;
+		if (previousSummary) {
+			promptText += `<previous-summary>\n${previousSummary}\n</previous-summary>\n\n`;
+		}
+		promptText += basePrompt;
+		requestContext = buildSummarizationContext(promptText);
 	}
 
-	// Serialize conversation to text so model doesn't try to continue it
-	// Convert to LLM messages first (handles custom types like bashExecution, custom, etc.)
-	const llmMessages = convertToLlm(currentMessages);
-	const conversationText = serializeConversation(llmMessages);
-
-	// Build the prompt with conversation wrapped in tags
-	let promptText = `<conversation>\n${conversationText}\n</conversation>\n\n`;
-	if (previousSummary) {
-		promptText += `<previous-summary>\n${previousSummary}\n</previous-summary>\n\n`;
-	}
-	promptText += basePrompt;
-
-	const completionOptions = createSummarizationOptions(model, apiKey, headers, env, signal, thinkingLevel, sessionId);
-
-	const response = await completeSummarization(
+	const completionOptions = createSummarizationOptions(
 		model,
-		buildSummarizationContext(promptText),
-		completionOptions,
-		streamFn,
-		retry,
-		callbacks,
+		apiKey,
+		requestHeaders,
+		env,
+		signal,
+		thinkingLevel,
+		sessionId,
 	);
+	if (forceNoTools) {
+		completionOptions.toolChoice = "none";
+	}
+
+	const response = await completeSummarization(model, requestContext, completionOptions, streamFn, retry, callbacks);
 
 	const failure = getSummarizationFailure(response, "Summarization");
 	if (failure) {
@@ -821,6 +899,21 @@ export interface CompactionPreparation {
 	fileOps: FileOperations;
 	/** Compaction settions from settings.jsonl	*/
 	settings: CompactionSettings;
+	/** Exact live-aligned projected messages [System, ...historyEnd] for PGX KV-prefix-forked compaction. */
+	prefixForkMessages?: AgentMessage[];
+	/** True when `prefixForkMessages` already contains the previous compaction summary message. */
+	prefixIncludesPreviousSummary?: boolean;
+}
+
+function buildPrefixForkMessages(projection: SessionProjection, historyEnd: number): AgentMessage[] | undefined {
+	const currentSystem = getCurrentSystemMessage(projection.messages);
+	if (!currentSystem) return undefined;
+	const rawPrefix = projection.entries.slice(0, historyEnd).flatMap((entry) => entry.messages);
+	if (rawPrefix.length === 0) return undefined;
+	if (getCurrentSystemMessage(rawPrefix) !== currentSystem) {
+		return [currentSystem, ...rawPrefix.filter((m) => m.role !== "system")];
+	}
+	return rawPrefix;
 }
 
 function isProjectedTurnStart(entry: ProjectedSessionEntry): boolean {
@@ -1008,6 +1101,8 @@ export function prepareCompaction(
 		}
 	}
 
+	const prefixForkMessages = buildPrefixForkMessages(projection, historyEnd);
+
 	return {
 		firstKeptEntryId,
 		messagesToSummarize,
@@ -1017,6 +1112,7 @@ export function prepareCompaction(
 		previousSummary,
 		fileOps,
 		settings,
+		...(prefixForkMessages ? { prefixForkMessages, prefixIncludesPreviousSummary: prevCompactionIndex >= 0 } : {}),
 	};
 }
 
@@ -1164,6 +1260,7 @@ export function prepareCompactionForStaging(
 
 	const summarizedEntryIds = projectedEntries.slice(boundaryStart, stageCutIndex).map((e) => e.sourceEntry.id);
 	const fileOps = extractFileOperations(messagesToSummarize, sourceEntries, prevCompactionIndex);
+	const prefixForkMessages = buildPrefixForkMessages(projection, stageCutIndex);
 
 	return {
 		baseCompactionId,
@@ -1177,6 +1274,7 @@ export function prepareCompactionForStaging(
 			previousSummary,
 			fileOps,
 			settings,
+			...(prefixForkMessages ? { prefixForkMessages, prefixIncludesPreviousSummary: prevCompactionIndex >= 0 } : {}),
 		},
 	};
 }
@@ -1335,6 +1433,31 @@ export function buildStagedCompactionCheckpoint(
 	};
 }
 
+/**
+ * Build the exact post-compaction message prefix (`[SystemMessage, CompactionSummaryMessage, ...keptMessages]`)
+ * for an idle PGX KV pre-warm immediately after background staging completes. Matches the exact projection
+ * that `SessionManager.appendCompaction()` will emit once the staged checkpoint swaps in at 70%.
+ */
+export function buildPostStagePrewarmMessages(
+	pathEntries: SessionEntry[],
+	staged: StagedCompactionCheckpoint,
+): AgentMessage[] | undefined {
+	const projection = buildSessionProjection(pathEntries);
+	const currentSystem = getCurrentSystemMessage(projection.messages);
+	if (!currentSystem) return undefined;
+	const firstKeptIdx = projection.entries.findIndex((entry) => entry.sourceEntry.id === staged.firstKeptEntryId);
+	if (firstKeptIdx < 0) return undefined;
+	const keptMessages = projection.entries
+		.slice(firstKeptIdx)
+		.flatMap((entry) => entry.messages.filter((m) => m.role !== "system"));
+	const summaryMsg = createCompactionSummaryMessage(
+		staged.formattedSummary,
+		staged.tokensAtStage,
+		new Date(staged.createdAt).toISOString(),
+	);
+	return [currentSystem, summaryMsg, ...keptMessages];
+}
+
 // ============================================================================
 // Main compaction function
 // ============================================================================
@@ -1375,6 +1498,7 @@ export async function compact(
 	retry?: RetryPolicy,
 	callbacks?: RetryCallbacks,
 	sessionId?: string,
+	sessionThinkingLevel?: ThinkingLevel,
 ): Promise<CompactionResult> {
 	const {
 		firstKeptEntryId,
@@ -1384,7 +1508,18 @@ export async function compact(
 		tokensBefore,
 		previousSummary,
 		fileOps,
+		prefixForkMessages,
+		prefixIncludesPreviousSummary,
 	} = preparation;
+
+	const prefixFork: PrefixForkOptions | undefined =
+		prefixForkMessages && prefixForkMessages.length > 0
+			? {
+					messages: prefixForkMessages,
+					sessionThinkingLevel,
+					includesPreviousSummary: prefixIncludesPreviousSummary,
+				}
+			: undefined;
 
 	// Generate summaries and merge into one
 	let summary: string;
@@ -1409,6 +1544,7 @@ export async function compact(
 				retry,
 				callbacks,
 				sessionId,
+				prefixFork,
 			);
 			historyText = historyResult.text;
 			historyUsage = historyResult.usage;
@@ -1447,6 +1583,7 @@ export async function compact(
 			retry,
 			callbacks,
 			sessionId,
+			prefixFork,
 		);
 		summary = result.text;
 		summaryUsage = result.usage;

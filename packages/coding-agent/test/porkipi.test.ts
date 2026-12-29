@@ -15,6 +15,7 @@ import {
 	computeBpeStats,
 	computeCompactionProgress,
 	computeKvMemoryStats,
+	computeRetrievalSyncDelta,
 	computeRooflineStats,
 	computeTokenEntropyFromTopLogprobs,
 	DEFAULT_PORKIPI_CONFIG,
@@ -29,6 +30,7 @@ import {
 	formatWorklogTime,
 	inspectBashCommandMeta,
 	isNewerSemver,
+	isRetrievalSyncEligibleModel,
 	normalizePorkiPiConfig,
 	normalizeSystemPromptOverride,
 	PORKIPI_VERSION,
@@ -40,9 +42,11 @@ import {
 	renderPulseBar,
 	resolveExplainTabId,
 	resolveModelArchSpec,
+	resolveRetrievalSyncUrl,
 	SYSTEM_PROMPT_APPEND_FILE_HEADER,
 	SYSTEM_PROMPT_APPEND_HEADER,
 	serializeSystemPromptFile,
+	shouldIndexRetrievalFile,
 	shouldTriggerAutoCompact,
 	shouldTriggerBackgroundStage,
 	shouldTrimTool,
@@ -927,5 +931,57 @@ describe("PorkiPi PGX / Muse extension helpers", () => {
 				inFlight: false,
 			}),
 		).toBe(false); // >= 70% belongs to foreground auto-compact swap, not background stage
+
+		// Phase 1 PGX live workspace retrieval sync helpers
+		expect(
+			isRetrievalSyncEligibleModel({
+				provider: "pgx",
+				api: "openai-completions",
+				id: "muse-glimmer-1.5-30b-unbound-fp8",
+				baseUrl: "http://thinkstationpgx-023f.local:8432/v1",
+			}),
+		).toBe(true);
+		expect(
+			isRetrievalSyncEligibleModel({
+				provider: "openai",
+				api: "openai-completions",
+				id: "muse-glimmer-1.5-30b-unbound-fp8",
+				baseUrl: "https://api.openai.com/v1",
+			}),
+		).toBe(false);
+		expect(
+			isRetrievalSyncEligibleModel({
+				provider: "pgx",
+				api: "openai-completions",
+				id: "qwen3.8-27b",
+				baseUrl: "http://thinkstationpgx-023f.local:8432/v1",
+			}),
+		).toBe(false);
+		expect(resolveRetrievalSyncUrl("http://thinkstationpgx-023f.local:8432/v1/")).toBe(
+			"http://thinkstationpgx-023f.local:8432/v1/retrieval/sync",
+		);
+		expect(resolveRetrievalSyncUrl("http://127.0.0.1:8439")).toBe("http://127.0.0.1:8439/v1/retrieval/sync");
+		expect(shouldIndexRetrievalFile("src/core/compaction/compaction.ts", 4096)).toBe(true);
+		expect(shouldIndexRetrievalFile("CMakeLists.txt", 1024)).toBe(true);
+		expect(shouldIndexRetrievalFile("node_modules/foo/index.ts", 1024)).toBe(false);
+		expect(shouldIndexRetrievalFile("dist/bundle.min.js", 1024)).toBe(false);
+		expect(shouldIndexRetrievalFile("src/big.ts", 512 * 1024)).toBe(false);
+
+		const delta = computeRetrievalSyncDelta(
+			new Map([
+				["a.ts", { mtimeMs: 100, size: 10 }],
+				["b.ts", { mtimeMs: 100, size: 20 }],
+				["deleted.ts", { mtimeMs: 100, size: 30 }],
+			]),
+			new Map([
+				["a.ts", { mtimeMs: 100, size: 10 }],
+				["b.ts", { mtimeMs: 200, size: 22 }],
+				["added.ts", { mtimeMs: 300, size: 40 }],
+			]),
+		);
+		expect(delta).toEqual({
+			changed: ["added.ts", "b.ts"],
+			removed: ["deleted.ts"],
+		});
 	});
 });

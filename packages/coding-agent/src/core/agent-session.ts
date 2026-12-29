@@ -32,7 +32,13 @@ import {
 	type StreamFn,
 	type ThinkingLevel,
 } from "@earendil-works/pi-agent-core";
-import { contentText, getCurrentSystemMessage, getCurrentTools, retryDelayMs } from "@earendil-works/pi-ai";
+import {
+	contentText,
+	getCurrentSystemMessage,
+	getCurrentTools,
+	normalizeContext,
+	retryDelayMs,
+} from "@earendil-works/pi-ai";
 import type {
 	AssistantMessage,
 	AuthResult,
@@ -67,21 +73,25 @@ import { type BashResult, executeBashWithOperations } from "./bash-executor.ts";
 import { generateBugReportSummary } from "./bug-report.ts";
 import type { CacheWarmer, CacheWarmingStatus } from "./cache-warmer.ts";
 import {
+	buildPostStagePrewarmMessages,
 	buildStagedCompactionCheckpoint,
 	type CompactionPreparation,
 	type CompactionResult,
 	calculateContextTokens,
 	collectEntriesForBranchSummary,
 	compact,
+	completeSummarization,
 	computeMaxInstantStagedDeltaTokens,
 	estimateContextTokens,
 	estimateProjectedContextTokens,
 	estimateTokens,
 	generateBranchSummary,
 	isLocalOpenAiSummarizationModel,
+	isPgxPrefixForkModel,
 	prepareCompaction,
 	prepareCompactionForStaging,
 	resolveCompactionWithStage,
+	resolveSessionEffortHeader,
 	type StagedCompactionCheckpoint,
 	shouldCompact,
 } from "./compaction/index.ts";
@@ -467,7 +477,10 @@ export class AgentSession {
 	private _compactionAbortController: AbortController | undefined = undefined;
 	private _autoCompactionAbortController: AbortController | undefined = undefined;
 	private _bgCompactionAbortController: AbortController | undefined = undefined;
+	private _bgPrewarmTimer: ReturnType<typeof setTimeout> | undefined = undefined;
+	private _bgPrewarmAbortController: AbortController | undefined = undefined;
 	private _stagedCompaction: StagedCompactionCheckpoint | undefined = undefined;
+	private _stagedPrewarmed = false;
 	private _overflowRecoveryAttempted = false;
 
 	// Branch summarization state
@@ -3021,10 +3034,19 @@ export class AgentSession {
 	// =========================================================================
 
 	/**
-	 * Immediately abort any in-flight idle background compaction staging without discarding an
-	 * already-completed staged checkpoint. Called synchronously when user input or a new turn begins.
+	 * Immediately abort any in-flight idle background compaction staging or post-stage KV pre-warm
+	 * without discarding an already-completed staged checkpoint. Called synchronously when user input
+	 * or a new turn begins.
 	 */
 	abortBackgroundCompaction(): void {
+		if (this._bgPrewarmTimer) {
+			clearTimeout(this._bgPrewarmTimer);
+			this._bgPrewarmTimer = undefined;
+		}
+		if (this._bgPrewarmAbortController) {
+			this._bgPrewarmAbortController.abort();
+			this._bgPrewarmAbortController = undefined;
+		}
 		if (this._bgCompactionAbortController) {
 			this._bgCompactionAbortController.abort();
 			this._bgCompactionAbortController = undefined;
@@ -3038,12 +3060,15 @@ export class AgentSession {
 	clearStagedCompaction(): void {
 		this.abortBackgroundCompaction();
 		this._stagedCompaction = undefined;
+		this._stagedPrewarmed = false;
 	}
 
 	/** Read-only status of idle background compaction staging. */
 	getStagedCompactionStatus(): {
 		staged: boolean;
 		inFlight: boolean;
+		prewarmed: boolean;
+		prewarmInFlight: boolean;
 		firstKeptEntryId?: string;
 		summarizedEntries?: number;
 		tokensAtStage?: number;
@@ -3051,10 +3076,107 @@ export class AgentSession {
 		return {
 			staged: this._stagedCompaction !== undefined,
 			inFlight: this._bgCompactionAbortController !== undefined,
+			prewarmed: this._stagedPrewarmed,
+			prewarmInFlight: this._bgPrewarmAbortController !== undefined,
 			firstKeptEntryId: this._stagedCompaction?.firstKeptEntryId,
 			summarizedEntries: this._stagedCompaction?.summarizedEntryIds.length,
 			tokensAtStage: this._stagedCompaction?.tokensAtStage,
 		};
+	}
+
+	/**
+	 * Schedule a lightweight idle PGX KV pre-warm (`maxTokens: 1`, `X-PorkiPi-Prewarm: 1`)
+	 * 1,500 ms after background staging completes so the compacted prefix is already parked
+	 * in `mengine`'s RAM `SessionStore` when 70% auto-compaction swaps in.
+	 */
+	private _schedulePostStagePrewarm(
+		candidate: StagedCompactionCheckpoint,
+		selectedModel: Model<any>,
+		delayMs = 1500,
+	): void {
+		if (!isPgxPrefixForkModel(selectedModel)) return;
+		if (this._bgPrewarmTimer) {
+			clearTimeout(this._bgPrewarmTimer);
+			this._bgPrewarmTimer = undefined;
+		}
+		this._bgPrewarmTimer = setTimeout(() => {
+			this._bgPrewarmTimer = undefined;
+			void this._runPostStagePrewarm(candidate, selectedModel);
+		}, delayMs);
+		if (typeof this._bgPrewarmTimer.unref === "function") {
+			this._bgPrewarmTimer.unref();
+		}
+	}
+
+	private async _runPostStagePrewarm(
+		candidate: StagedCompactionCheckpoint,
+		selectedModel: Model<any>,
+	): Promise<boolean> {
+		if (
+			this._stagedCompaction !== candidate ||
+			!this.isIdle ||
+			this.pendingMessageCount > 0 ||
+			this._promptPreflightCount > 0 ||
+			this.isCompacting ||
+			this._bgCompactionAbortController !== undefined ||
+			this._bgPrewarmAbortController !== undefined
+		) {
+			return false;
+		}
+		if (!isPgxPrefixForkModel(selectedModel)) return false;
+
+		const prewarmMessages = buildPostStagePrewarmMessages(this.sessionManager.getBranch(), candidate);
+		if (!prewarmMessages || prewarmMessages.length < 2) return false;
+
+		const abortController = new AbortController();
+		this._bgPrewarmAbortController = abortController;
+		try {
+			const request = await this._getSummarizationRequestAuth(selectedModel, abortController.signal);
+			if (
+				abortController.signal.aborted ||
+				this._stagedCompaction !== candidate ||
+				!this.isIdle ||
+				this.pendingMessageCount > 0 ||
+				this.isCompacting ||
+				!isPgxPrefixForkModel(request.model)
+			) {
+				return false;
+			}
+			const prewarmHeaders: Record<string, string> = {
+				...(request.headers ?? {}),
+				"X-PorkiPi-Prewarm": "1",
+				"X-PorkiPi-Compaction-Fork": "1",
+				"X-PorkiPi-Session-Effort": resolveSessionEffortHeader(request.model, this.thinkingLevel),
+			};
+			await completeSummarization(
+				request.model,
+				normalizeContext({ messages: convertToLlm(prewarmMessages) }),
+				{
+					signal: abortController.signal,
+					apiKey: request.apiKey,
+					headers: prewarmHeaders,
+					env: request.env,
+					temperature: 0,
+					samplingParams: { ...(request.model.samplingParams ?? {}), temperature: 0 },
+					maxTokens: 1,
+					toolChoice: "none",
+				},
+				this.agent.streamFunction,
+				{ enabled: false, maxRetries: 0, baseDelayMs: 0 },
+				undefined,
+			);
+			if (abortController.signal.aborted || this._stagedCompaction !== candidate) {
+				return false;
+			}
+			this._stagedPrewarmed = true;
+			return true;
+		} catch {
+			return false;
+		} finally {
+			if (this._bgPrewarmAbortController === abortController) {
+				this._bgPrewarmAbortController = undefined;
+			}
+		}
 	}
 
 	/**
@@ -3105,6 +3227,7 @@ export class AgentSession {
 				{ enabled: false, maxRetries: 0, baseDelayMs: 0 },
 				undefined,
 				undefined,
+				this.thinkingLevel,
 			);
 			if (abortController.signal.aborted || !this.isIdle || this.pendingMessageCount > 0 || this.isCompacting) {
 				return false;
@@ -3116,6 +3239,8 @@ export class AgentSession {
 				return false;
 			}
 			this._stagedCompaction = candidate;
+			this._stagedPrewarmed = false;
+			this._schedulePostStagePrewarm(candidate, request.model);
 			return true;
 		} catch {
 			// Background staging is purely opportunistic: aborts and transient errors stay completely silent.
@@ -3290,6 +3415,7 @@ export class AgentSession {
 			this.settingsManager.getRetrySettings(),
 			this._summarizationRetryCallbacks({ source: "compaction", reason }),
 			undefined, // sessionId
+			this.thinkingLevel,
 		);
 		if (hasProgressListeners && !signal.aborted) {
 			phase = "saving";

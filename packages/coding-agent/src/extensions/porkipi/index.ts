@@ -10,7 +10,7 @@
 
 import { execFile } from "node:child_process";
 import { existsSync, mkdirSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
-import { readdir, realpath, stat } from "node:fs/promises";
+import { readdir, readFile, realpath, stat } from "node:fs/promises";
 import { homedir } from "node:os";
 import { dirname, join } from "node:path";
 import type { ThinkingLevel } from "@earendil-works/pi-agent-core";
@@ -40,6 +40,7 @@ import {
 	computeBpeStats,
 	computeCompactionProgress,
 	computeKvMemoryStats,
+	computeRetrievalSyncDelta,
 	computeRooflineStats,
 	computeTokenEntropyFromTopLogprobs,
 	DEFAULT_PORKIPI_CONFIG,
@@ -59,6 +60,7 @@ import {
 	formatWorklogTime,
 	inspectBashCommandMeta,
 	isNewerSemver,
+	isRetrievalSyncEligibleModel,
 	normalizePorkiPiConfig,
 	normalizeSystemPromptOverride,
 	PORKIPI_GITHUB_RELEASES_API,
@@ -69,12 +71,15 @@ import {
 	parsePsDescendants,
 	parseSystemPromptFile,
 	parseThinkingPrefix,
+	type RetrievalFileStamp,
 	renderContextBar,
 	renderPulseBar,
 	resolveExplainTabId,
 	resolveModelArchSpec,
+	resolveRetrievalSyncUrl,
 	type SystemPromptOverride,
 	serializeSystemPromptFile,
+	shouldIndexRetrievalFile,
 	shouldTriggerAutoCompact,
 	shouldTriggerBackgroundStage,
 	shouldTrimTool,
@@ -525,6 +530,194 @@ export default function porkipiExtension(pi: ExtensionAPI) {
 			}, 60_000);
 			if (typeof updateCheckTimer.unref === "function") updateCheckTimer.unref();
 		}
+	};
+
+	let retrievalSyncTimer: ReturnType<typeof setTimeout> | undefined;
+	let retrievalSyncInFlight = false;
+	let retrievalSyncPendingFull = false;
+	let retrievalSyncWorkspace = "";
+	let retrievalSyncedStamps = new Map<string, RetrievalFileStamp>();
+
+	const stopRetrievalSyncTimer = () => {
+		if (retrievalSyncTimer) {
+			clearTimeout(retrievalSyncTimer);
+			retrievalSyncTimer = undefined;
+		}
+	};
+
+	const listWorkspaceGitFiles = (cwd: string): Promise<string[] | undefined> =>
+		new Promise((resolve) => {
+			execFile(
+				"git",
+				["-C", cwd, "ls-files", "-co", "--exclude-standard"],
+				{ timeout: 2500, maxBuffer: 4 * 1024 * 1024 },
+				(err, stdout) => {
+					if (err || typeof stdout !== "string") {
+						resolve(undefined);
+						return;
+					}
+					const files = stdout
+						.split("\n")
+						.map((line) => line.trim())
+						.filter((line) => line.length > 0);
+					resolve(files);
+				},
+			);
+		});
+
+	const runWorkspaceRetrievalSync = async (ctx: ExtensionContext, fullRequested: boolean): Promise<void> => {
+		if (process.env.VITEST || process.env.PORKIPI_NO_RETRIEVAL_SYNC === "1") return;
+		const model = ctx.model;
+		const cwd = ctx.cwd;
+		if (!cwd || !isRetrievalSyncEligibleModel(model)) return;
+		const syncUrl = resolveRetrievalSyncUrl(model?.baseUrl);
+		if (!syncUrl || !model) return;
+		if (retrievalSyncInFlight) {
+			if (fullRequested) retrievalSyncPendingFull = true;
+			return;
+		}
+		retrievalSyncInFlight = true;
+		try {
+			const workspaceChanged = retrievalSyncWorkspace !== cwd;
+			const isFull = fullRequested || workspaceChanged;
+			if (workspaceChanged) {
+				retrievalSyncedStamps = new Map();
+			}
+			const relFiles = await listWorkspaceGitFiles(cwd);
+			if (!relFiles || relFiles.length === 0) return;
+
+			const currentStamps = new Map<string, RetrievalFileStamp>();
+			const MAX_FILES = 400;
+			let eligibleCount = 0;
+			for (const rel of relFiles) {
+				if (eligibleCount >= MAX_FILES) break;
+				if (!shouldIndexRetrievalFile(rel)) continue;
+				try {
+					const st = await stat(join(cwd, rel));
+					if (!st.isFile() || !shouldIndexRetrievalFile(rel, st.size)) continue;
+					currentStamps.set(rel, { mtimeMs: Math.floor(st.mtimeMs), size: st.size });
+					eligibleCount += 1;
+				} catch {
+					// Ignore deleted or unreadable files
+				}
+			}
+
+			const delta = computeRetrievalSyncDelta(isFull ? new Map() : retrievalSyncedStamps, currentStamps);
+			if (!isFull && delta.changed.length === 0 && delta.removed.length === 0) {
+				return;
+			}
+
+			const headers: Record<string, string> = { "Content-Type": "application/json" };
+			try {
+				const resolved = await ctx.modelRegistry.getApiKeyAndHeaders(model);
+				if (resolved.ok) {
+					if (resolved.headers) {
+						for (const [k, v] of Object.entries(resolved.headers)) {
+							if (typeof v === "string") headers[k] = v;
+						}
+					}
+					if (resolved.apiKey && !headers.Authorization && !headers.authorization) {
+						headers.Authorization = `Bearer ${resolved.apiKey}`;
+					}
+				}
+			} catch {
+				// Proceed without auth header if local endpoint does not require one
+			}
+
+			const filesToSend: Array<{ path: string; text: string }> = [];
+			const MAX_BATCH_BYTES = 3 * 1024 * 1024;
+			const MAX_BATCH_FILES = 120;
+			let batchBytes = 0;
+			let firstBatch = true;
+			let allOk = true;
+
+			const flushBatch = async (removePaths: string[]): Promise<boolean> => {
+				if (filesToSend.length === 0 && removePaths.length === 0 && !(firstBatch && isFull)) {
+					return true;
+				}
+				const controller = new AbortController();
+				const timeout = setTimeout(() => controller.abort(), 5000);
+				if (typeof timeout.unref === "function") timeout.unref();
+				try {
+					const body = JSON.stringify({
+						workspace: cwd,
+						replace: firstBatch && isFull,
+						files: filesToSend,
+						remove: removePaths,
+					});
+					const res = await fetch(syncUrl, {
+						method: "POST",
+						headers,
+						body,
+						signal: controller.signal,
+					});
+					firstBatch = false;
+					filesToSend.length = 0;
+					batchBytes = 0;
+					return res.ok;
+				} catch {
+					filesToSend.length = 0;
+					batchBytes = 0;
+					return false;
+				} finally {
+					clearTimeout(timeout);
+				}
+			};
+
+			for (const rel of delta.changed) {
+				try {
+					const buf = await readFile(join(cwd, rel));
+					if (buf.includes(0)) continue; // Skip binary files
+					const text = buf.toString("utf-8");
+					if (
+						filesToSend.length >= MAX_BATCH_FILES ||
+						(filesToSend.length > 0 && batchBytes + buf.length > MAX_BATCH_BYTES)
+					) {
+						const ok = await flushBatch([]);
+						if (!ok) {
+							allOk = false;
+							break;
+						}
+					}
+					filesToSend.push({ path: rel, text });
+					batchBytes += buf.length;
+				} catch {
+					// Ignore transient read errors
+				}
+			}
+
+			if (allOk) {
+				allOk = await flushBatch(delta.removed);
+			}
+			if (allOk) {
+				retrievalSyncWorkspace = cwd;
+				retrievalSyncedStamps = currentStamps;
+			}
+		} catch {
+			// Best-effort background indexing: never interfere with live coding
+		} finally {
+			retrievalSyncInFlight = false;
+			if (retrievalSyncPendingFull) {
+				retrievalSyncPendingFull = false;
+				scheduleWorkspaceRetrievalSync(ctx, { full: true, delayMs: 800 });
+			}
+		}
+	};
+
+	const scheduleWorkspaceRetrievalSync = (ctx: ExtensionContext, opts?: { full?: boolean; delayMs?: number }) => {
+		if (process.env.VITEST || process.env.PORKIPI_NO_RETRIEVAL_SYNC === "1") return;
+		if (!ctx.cwd || !isRetrievalSyncEligibleModel(ctx.model)) return;
+		const full = opts?.full ?? false;
+		if (full) retrievalSyncPendingFull = true;
+		stopRetrievalSyncTimer();
+		const delay = Math.max(50, opts?.delayMs ?? 300);
+		retrievalSyncTimer = setTimeout(() => {
+			retrievalSyncTimer = undefined;
+			const runFull = full || retrievalSyncPendingFull;
+			retrievalSyncPendingFull = false;
+			void runWorkspaceRetrievalSync(ctx, runFull);
+		}, delay);
+		if (typeof retrievalSyncTimer.unref === "function") retrievalSyncTimer.unref();
 	};
 
 	const getCurrentCompactionPercent = (): number => {
@@ -1522,6 +1715,7 @@ export default function porkipiExtension(pi: ExtensionAPI) {
 			showStartupToast(ctx);
 		}
 		startUpdateWatch(ctx);
+		scheduleWorkspaceRetrievalSync(ctx, { full: true, delayMs: 250 });
 	});
 
 	pi.on("before_agent_start", (event, ctx) => {
@@ -1549,6 +1743,7 @@ export default function porkipiExtension(pi: ExtensionAPI) {
 		if (ctx.hasUI) {
 			showStartupToast(ctx);
 		}
+		scheduleWorkspaceRetrievalSync(ctx, { full: true, delayMs: 250 });
 		requestRenderRef?.();
 	});
 
@@ -1572,6 +1767,7 @@ export default function porkipiExtension(pi: ExtensionAPI) {
 
 	pi.on("session_shutdown", (_event, ctx) => {
 		cancelBgStageTimer(ctx);
+		stopRetrievalSyncTimer();
 		stopTickTimer();
 		stopCompactTickTimer();
 		stopToolProbeTimer();
@@ -1726,6 +1922,12 @@ export default function porkipiExtension(pi: ExtensionAPI) {
 			requestRenderRef?.();
 		}
 		return { action: "transform", text: parsed.text };
+	});
+
+	pi.on("before_provider_headers", (event, ctx) => {
+		if (isRetrievalSyncEligibleModel(ctx.model) && ctx.cwd) {
+			event.headers["X-PorkiPi-Workspace"] = ctx.cwd;
+		}
 	});
 
 	pi.on("before_provider_request", (_event, ctx) => {
@@ -2198,7 +2400,10 @@ export default function porkipiExtension(pi: ExtensionAPI) {
 	});
 
 	// Smart tool-result context hygiene (protects PGX prefill & 30B Muse when compaction is off)
-	pi.on("tool_result", (event) => {
+	pi.on("tool_result", (event, ctx) => {
+		if ((event.toolName === "edit" || event.toolName === "write") && !event.isError) {
+			scheduleWorkspaceRetrievalSync(ctx, { full: false, delayMs: 1200 });
+		}
 		if (config.trimChars <= 0) return undefined;
 		if (!Array.isArray(event.content) || event.content.length === 0) return undefined;
 

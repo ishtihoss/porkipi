@@ -345,6 +345,8 @@ export interface ContextUsage {
 export interface StagedCompactionStatus {
 	staged: boolean;
 	inFlight: boolean;
+	prewarmed?: boolean;
+	prewarmInFlight?: boolean;
 	firstKeptEntryId?: string;
 	summarizedEntries?: number;
 	tokensAtStage?: number;

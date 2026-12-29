@@ -8,13 +8,17 @@ import { describe, expect, it } from "vitest";
 import { AgentSession } from "../src/core/agent-session.ts";
 import { AuthStorage } from "../src/core/auth-storage.ts";
 import {
+	buildPostStagePrewarmMessages,
 	buildStagedCompactionCheckpoint,
+	compact,
 	computeMaxInstantStagedDeltaTokens,
 	DEFAULT_COMPACTION_SETTINGS,
 	isLocalOpenAiSummarizationModel,
+	isPgxPrefixForkModel,
 	prepareCompaction,
 	prepareCompactionForStaging,
 	resolveCompactionWithStage,
+	resolveSessionEffortHeader,
 } from "../src/core/compaction/compaction.ts";
 import { serializeConversation, stripFormattedFileOperations } from "../src/core/compaction/utils.ts";
 import { SessionManager } from "../src/core/session-manager.ts";
@@ -705,5 +709,254 @@ describe("Idle background compaction staging & instant swap", () => {
 		// Cut must advance past lastUserId (onto failedAsstId) rather than snapping back to lastUserId
 		expect(prep?.firstKeptEntryId).not.toBe(lastUserId);
 		expect(prep?.firstKeptEntryId).toBe(failedAsstId);
+	});
+
+	it("uses Prefix-Aligned KV Fork on PGX Muse models (preserving SystemMessage + tools) and falls back on cloud/delta", async () => {
+		expect(isPgxPrefixForkModel(pgxModel)).toBe(true);
+		expect(
+			isPgxPrefixForkModel({
+				...pgxModel,
+				id: "qwen3.8-27b",
+			}),
+		).toBe(false);
+		expect(
+			isPgxPrefixForkModel({
+				...pgxModel,
+				provider: "openai",
+				baseUrl: "https://api.openai.com/v1",
+			}),
+		).toBe(false);
+		expect(resolveSessionEffortHeader(pgxModel, "xhigh")).toBe("xhigh");
+		expect(resolveSessionEffortHeader(pgxModel, "off")).toBe("none");
+
+		const sm = SessionManager.inMemory();
+		sm.appendMessage({
+			role: "system",
+			content: "Live PorkiPi System Prompt",
+			toolsAdded: [
+				{
+					name: "read",
+					description: "Read file",
+					parameters: { type: "object", properties: { path: { type: "string" } } } as any,
+				},
+			],
+			timestamp: 900,
+		});
+		populateSession(sm, 6, 8000);
+
+		const settings = { ...DEFAULT_COMPACTION_SETTINGS, keepRecentTokens: 8000 };
+		const prep = prepareCompaction(sm.getBranch(), settings);
+		expect(prep?.prefixForkMessages).toBeDefined();
+		expect(prep?.prefixForkMessages?.[0]?.role).toBe("system");
+
+		const capturedCalls: Array<{ ctx: any; opts: any }> = [];
+		const mockStreamFn = (_model: Model<any>, ctx: any, opts: any) => {
+			capturedCalls.push({ ctx, opts });
+			const stream = createAssistantMessageEventStream();
+			queueMicrotask(() => {
+				stream.push({
+					type: "done",
+					reason: "stop",
+					message: {
+						role: "assistant",
+						content: [{ type: "text", text: "## Goal\nForked KV summary" }],
+						api: "openai-completions",
+						provider: "pgx",
+						model: pgxModel.id,
+						usage: zeroUsage,
+						stopReason: "stop",
+						timestamp: Date.now(),
+					},
+				});
+			});
+			return stream;
+		};
+
+		// 1. PGX Muse model with live SystemMessage -> prefix-aligned KV fork
+		await compact(
+			prep!,
+			pgxModel,
+			"test-key",
+			undefined,
+			undefined,
+			undefined,
+			"off",
+			mockStreamFn as any,
+			undefined,
+			undefined,
+			undefined,
+			undefined,
+			"xhigh",
+		);
+		expect(capturedCalls).toHaveLength(1);
+		const pgxCall = capturedCalls[0];
+		expect(pgxCall.ctx.messages[0].role).toBe("system");
+		expect(pgxCall.ctx.messages[0].content).toBe("Live PorkiPi System Prompt");
+		expect(pgxCall.ctx.messages[0].toolsAdded).toHaveLength(1);
+		expect(pgxCall.ctx.messages.length).toBeGreaterThan(2);
+		expect(pgxCall.opts.toolChoice).toBe("none");
+		expect(pgxCall.opts.temperature).toBe(0);
+		expect(pgxCall.opts.maxTokens).toBe(16384);
+		expect(pgxCall.opts.reasoning).toBeUndefined();
+		expect(pgxCall.opts.headers["X-PorkiPi-Compaction-Fork"]).toBe("1");
+		expect(pgxCall.opts.headers["X-PorkiPi-Session-Effort"]).toBe("xhigh");
+
+		// 2. Cloud model -> falls back to standalone serialized summarization context (no fork headers)
+		const cloudModel: Model<"openai-completions"> = {
+			...pgxModel,
+			provider: "openai",
+			id: "gpt-4o",
+			baseUrl: "https://api.openai.com/v1",
+		};
+		await compact(
+			prep!,
+			cloudModel,
+			"test-key",
+			undefined,
+			undefined,
+			undefined,
+			"low",
+			mockStreamFn as any,
+			undefined,
+			undefined,
+			undefined,
+			undefined,
+			"xhigh",
+		);
+		expect(capturedCalls).toHaveLength(2);
+		const cloudCall = capturedCalls[1];
+		expect(cloudCall.ctx.messages).toHaveLength(2); // SUMMARIZATION_SYSTEM_PROMPT + serialized user prompt
+		expect(cloudCall.opts.toolChoice).toBeUndefined();
+		expect(cloudCall.opts.headers?.["X-PorkiPi-Compaction-Fork"]).toBeUndefined();
+
+		// 3. Build post-stage prewarm messages matching exact post-appendCompaction projection
+		const stagePlan = prepareCompactionForStaging(sm.getBranch(), settings);
+		expect(stagePlan).toBeDefined();
+		expect(stagePlan).not.toBe("already_fresh");
+		if (!stagePlan || stagePlan === "already_fresh") throw new Error("expected stage plan");
+		const staged = buildStagedCompactionCheckpoint(stagePlan, {
+			summary: "## Goal\nStaged summary",
+			firstKeptEntryId: stagePlan.preparation.firstKeptEntryId,
+			tokensBefore: stagePlan.preparation.tokensBefore,
+			usage: zeroUsage,
+		});
+		const prewarmMsgs = buildPostStagePrewarmMessages(sm.getBranch(), staged);
+		expect(prewarmMsgs).toBeDefined();
+		expect(prewarmMsgs?.[0]?.role).toBe("system");
+		expect(prewarmMsgs?.[1]?.role).toBe("compactionSummary");
+		expect(prewarmMsgs!.length).toBeGreaterThan(2);
+	});
+
+	it("fires idle post-stage KV pre-warm after 1500ms on PGX Muse and aborts it cleanly on user input", async () => {
+		const tempDir = join(tmpdir(), `pi-prewarm-${Date.now()}`);
+		mkdirSync(tempDir, { recursive: true });
+		try {
+			const sm = SessionManager.inMemory();
+			sm.appendMessage({
+				role: "system",
+				content: "Live PorkiPi System Prompt",
+				timestamp: 900,
+			});
+			populateSession(sm, 6, 8000);
+			const settingsManager = SettingsManager.inMemory({
+				compaction: { enabled: false, reserveTokens: 16384, keepRecentTokens: 8000 },
+			});
+			const authStorage = AuthStorage.create(join(tempDir, "auth.json"));
+			await authStorage.modify("pgx", async () => ({ type: "api_key", key: "test-key" }));
+			const modelRegistry = await createModelRegistry(authStorage, tempDir);
+
+			const prewarmCalls: Array<{ opts: any; ctx: any }> = [];
+			let holdPrewarm = false;
+			let sawPrewarmAbort = false;
+
+			const customStreamFn = (_model: Model<any>, ctx: any, opts: any) => {
+				const isPrewarm = opts?.headers?.["X-PorkiPi-Prewarm"] === "1";
+				if (isPrewarm) prewarmCalls.push({ opts, ctx });
+				const stream = createAssistantMessageEventStream();
+				if (isPrewarm && holdPrewarm) {
+					opts?.signal?.addEventListener("abort", () => {
+						sawPrewarmAbort = true;
+						stream.push({
+							type: "error",
+							reason: "aborted",
+							error: {
+								role: "assistant",
+								content: [],
+								api: "openai-completions",
+								provider: "pgx",
+								model: pgxModel.id,
+								usage: zeroUsage,
+								stopReason: "aborted",
+								errorMessage: "aborted",
+								timestamp: Date.now(),
+							},
+						});
+					});
+					return stream;
+				}
+				queueMicrotask(() => {
+					stream.push({
+						type: "done",
+						reason: "stop",
+						message: {
+							role: "assistant",
+							content: [{ type: "text", text: isPrewarm ? "ok" : "## Goal\nPre-staged summary" }],
+							api: "openai-completions",
+							provider: "pgx",
+							model: pgxModel.id,
+							usage: zeroUsage,
+							stopReason: "stop",
+							timestamp: Date.now(),
+						},
+					});
+				});
+				return stream;
+			};
+
+			const agent = new Agent({
+				streamFn: customStreamFn as any,
+				initialState: {
+					model: pgxModel,
+					thinkingLevel: "xhigh",
+					systemPrompt: "Live PorkiPi System Prompt",
+					tools: [],
+				},
+			});
+
+			const session = new AgentSession({
+				agent,
+				cwd: tempDir,
+				sessionManager: sm,
+				settingsManager,
+				modelRuntime: getModelRuntime(modelRegistry),
+				resourceLoader: createTestResourceLoader(),
+			});
+
+			// 1. Stage succeeds, then 1500ms later idle pre-warm fires automatically
+			expect(await session.stageBackgroundCompaction()).toBe(true);
+			expect(session.getStagedCompactionStatus().prewarmed).toBe(false);
+			await new Promise((r) => setTimeout(r, 1750));
+			expect(prewarmCalls).toHaveLength(1);
+			expect(prewarmCalls[0].opts.maxTokens).toBe(1);
+			expect(prewarmCalls[0].opts.toolChoice).toBe("none");
+			expect(prewarmCalls[0].opts.headers["X-PorkiPi-Prewarm"]).toBe("1");
+			expect(prewarmCalls[0].opts.headers["X-PorkiPi-Compaction-Fork"]).toBe("1");
+			expect(prewarmCalls[0].opts.headers["X-PorkiPi-Session-Effort"]).toBe("xhigh");
+			expect(session.getStagedCompactionStatus().prewarmed).toBe(true);
+
+			// 2. Abort an in-flight prewarm synchronously via abortBackgroundCompaction()
+			session.clearStagedCompaction();
+			holdPrewarm = true;
+			expect(await session.stageBackgroundCompaction()).toBe(true);
+			await new Promise((r) => setTimeout(r, 1650));
+			expect(session.getStagedCompactionStatus().prewarmInFlight).toBe(true);
+			session.abortBackgroundCompaction();
+			expect(sawPrewarmAbort).toBe(true);
+			expect(session.getStagedCompactionStatus().prewarmInFlight).toBe(false);
+
+			session.dispose();
+		} finally {
+			rmSync(tempDir, { recursive: true, force: true });
+		}
 	});
 });

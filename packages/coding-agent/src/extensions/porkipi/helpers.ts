@@ -1452,7 +1452,7 @@ export function formatToolBgCompactionStatus(
 		return {
 			statusMessage,
 			badgeLabel: "GPU COMPACTING",
-			liveInsight: `[TOOL: ${tool}] ${statusMessage} — KV-forking older turns on idle GPU so ${targetPct}% swap is 0ms`,
+			liveInsight: `[TOOL: ${tool}] ${statusMessage} (KV-forking older turns on idle GPU so ${targetPct}% swap is 0ms)`,
 			tone: "accent",
 			activeOnGpu: true,
 		};
@@ -1462,7 +1462,7 @@ export function formatToolBgCompactionStatus(
 		return {
 			statusMessage,
 			badgeLabel: "GPU PREWARM",
-			liveInsight: `[TOOL: ${tool}] ${statusMessage} — parking dual NVFP4 branch for sub-second cutover`,
+			liveInsight: `[TOOL: ${tool}] ${statusMessage} (parking dual NVFP4 branch for sub-second cutover)`,
 			tone: "mdLink",
 			activeOnGpu: true,
 		};
@@ -1542,10 +1542,10 @@ export function buildLearningMicroInsight(
 
 	if (live?.bgCompaction?.inFlight) {
 		const targetPct = live.bgCompaction.autoCompactPercent || 70;
-		return `[BG COMPACT] GPU silently KV-forking older turns while idle — ${targetPct}% auto-compact will swap in 0ms (typing yields instantly)`;
+		return `[BG COMPACT] GPU silently KV-forking older turns while idle (${targetPct}% auto-compact swaps in 0ms; typing yields instantly)`;
 	}
 	if (live?.bgCompaction?.prewarmInFlight) {
-		return "[BG PREWARM] GPU pre-warming compacted NVFP4 branch in unified RAM — typing yields in <1ms with 100% live KV intact";
+		return "[BG PREWARM] GPU pre-warming compacted NVFP4 branch in unified RAM (typing yields in <1ms with 100% live KV intact)";
 	}
 
 	if (!metrics) {
@@ -2155,7 +2155,7 @@ export function buildExplainTabContent(
 			"     unified RAM; 128-tok chunked preemption yields in <1ms if you type or a tool exits.",
 			"  3. Instant 0ms swap at auto-compact: Appends a non-destructive compaction node to the",
 			"     session JSONL (raw history stays safe via /tree or /rewind) and cuts over immediately",
-			"     with ~98.6% KV hit and sub-second Turn-1 TTFT — zero compaction stall.",
+			"     with ~98.6% KV hit and sub-second Turn-1 TTFT (zero compaction stall).",
 			"",
 			"Controls: /compact [focus instructions] · /porkipi compact 70|off · Esc cancels mid-run · /prune rewinds.",
 		);

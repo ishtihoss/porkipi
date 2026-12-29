@@ -2,7 +2,7 @@
 
 Thank you for your interest in contributing to **PorkiPi**!
 
-PorkiPi is an open-source fork of [`earendil-works/pi`](https://github.com/earendil-works/pi) focused on making local LLM engineering transparent, fast, and educational — teaching how Prefill, Decode, Roofline memory bandwidth, Hybrid KV caches, speculative decoding, tokenization, and entropy work in real time.
+PorkiPi is an open-source fork of [`earendil-works/pi`](https://github.com/earendil-works/pi) focused on making local LLM engineering transparent, fast, and educational, teaching how Prefill, Decode, Roofline memory bandwidth, Hybrid KV caches, speculative decoding, tokenization, and entropy work in real time.
 
 ## Great Places to Contribute
 

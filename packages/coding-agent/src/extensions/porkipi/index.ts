@@ -2560,7 +2560,7 @@ export default function porkipiExtension(pi: ExtensionAPI) {
 						syncBgStageWorkingMessage(ctx);
 						recordWorklog(
 							"COMPACT",
-							`[STAGE] gpu compacting while ${event.toolName} runs at ${pctNow.toFixed(0)}% (≥${toolStagePct}% tool-downtime target) — KV-forking older turns on idle GPU`,
+							`[STAGE] gpu compacting while ${event.toolName} runs at ${pctNow.toFixed(0)}% (≥${toolStagePct}% tool-downtime target): KV-forking older turns on idle GPU`,
 						);
 						toolWidgetRenderRef?.();
 						requestRenderRef?.();

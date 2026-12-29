@@ -123,15 +123,15 @@ porkipi --model gb10/muse-glimmer-1.5
 3. Ask a coding question and watch the bottom Matrix HUD light up live:
    - `PREFILL` → `THINK` → `STREAM` → `READY · 34.2 t/s · DFLASH 3.5x · BW 89% · TTFT 185ms · KV 99%`
 4. Run **`/explain`** (or `/worklog`) to browse all 9 tabs:
-   - **`1:Worklog`** — chronological timestamped feed (`s` toggles Session / Recent / Daily rollups, `e` exports Markdown)
-   - **`8:Compact`** — how Zero-Pause KV-Fork Compaction (45% tool-downtime / 55% idle staging → 0.01 ms swap at 70%) works without destroying history
-   - **`9:Math`** — Roofline GB/s & arithmetic intensity, exact hybrid KV memory (`2·L·H_kv·d·N·b`), geometric DFlash `α` & slot survival, BPE `chars/tok`, and GPU softmax entropy (`ent`) / Rényi-2 (`H2`).
+   - **`1:Worklog`:** chronological timestamped feed (`s` toggles Session / Recent / Daily rollups, `e` exports Markdown)
+   - **`8:Compact`:** how Zero-Pause KV-Fork Compaction (45% tool-downtime / 55% idle staging -> 0.01 ms swap at 70%) works without destroying history
+   - **`9:Math`:** Roofline GB/s & arithmetic intensity, exact hybrid KV memory (`2·L·H_kv·d·N·b`), geometric DFlash `α` & slot survival, BPE `chars/tok`, and GPU softmax entropy (`ent`) / Rényi-2 (`H2`).
 
 ---
 
 ## Tuning Tips for Local 30B Coding Sessions
 
-- **Fast turns vs. deep debugging:** Prefix any single prompt with `@low` or `@med` (e.g., `@low run git status and summarize`) to temporarily lower reasoning effort for that turn only — PorkiPi restores your previous effort (`high` / `xhigh`) automatically afterward.
+- **Fast turns vs. deep debugging:** Prefix any single prompt with `@low` or `@med` (e.g., `@low run git status and summarize`) to temporarily lower reasoning effort for that turn only. PorkiPi restores your previous effort (`high` / `xhigh`) automatically afterward.
 - **Steer mid-thought:** Press `Option+M` (`Alt+M`) to force-push a queued steering message without losing your place.
 - **Protect KV cache hits:** PorkiPi keeps your system prompt and tool schemas strictly constant across turns so `mengine` hits **95–99% KV prefix reuse**.
 - **Context hygiene & zero-pause compaction:** Auto-compaction triggers at **70% of the HUD bar** by default (`/porkipi compact 70|off`), silently pre-staging older turns on idle GPU cycles starting at **45% during long `bash` / tool runs** (`gpu compacting while bash runs`) and **55% while idle** so hitting 70% swaps in `0.01 ms`. Oversized bash outputs (`>16k chars`) are trimmed inline while spilling full raw logs to a mode-`0600` temp file so the model can still inspect exact line ranges via `read`.

@@ -327,14 +327,33 @@ describe("PorkiPi extension synthetic-event harness (index.ts)", () => {
 		await h.emit("session_shutdown");
 	});
 
-	it("uses faster 1.2s debounce at >=55% and skips tool-downtime staging below 45% or on paid cloud models", async () => {
-		// Below 45% (42%): should NOT stage
-		const low = createFakeExtensionHarness({ contextTokens: 110_000, contextWindow: 262_144 });
+	it("uses faster 1.2s debounce at >=55%, banks early text checkpoints with skipPrewarm in 20%..44% (>=36k tok), gives near-threshold tool_exit completion grace, and skips below 20% or on paid cloud models", async () => {
+		// Below 20% (17.2%): should NOT stage
+		const low = createFakeExtensionHarness({ contextTokens: 45_000, contextWindow: 262_144 });
 		await low.emit("session_start");
 		await low.emit("tool_execution_start", { toolCallId: "tc-low", toolName: "bash", args: { command: "sleep 10" } });
 		await vi.advanceTimersByTimeAsync(7000);
 		expect(low.stageBackgroundCompaction).not.toHaveBeenCalled();
 		await low.emit("session_shutdown");
+
+		// Early 22% band (57k / 262k): stages text checkpoint after 6s debounce with skipPrewarm=true so RAM branch slots are not churned early
+		const early = createFakeExtensionHarness({ contextTokens: 57_000, contextWindow: 262_144 });
+		await early.emit("session_start");
+		await early.emit("tool_execution_start", {
+			toolCallId: "tc-early",
+			toolName: "bash",
+			args: { command: "sleep 180" },
+		});
+		await vi.advanceTimersByTimeAsync(5900);
+		expect(early.stageBackgroundCompaction).not.toHaveBeenCalled();
+		await vi.advanceTimersByTimeAsync(200);
+		expect(early.stageBackgroundCompaction).toHaveBeenCalledTimes(1);
+		expect(early.stageBackgroundCompaction).toHaveBeenCalledWith({
+			allowDuringToolExecution: true,
+			skipPrewarm: true,
+		});
+		await early.emit("tool_execution_end", { toolCallId: "tc-early", toolName: "bash" });
+		await early.emit("session_shutdown");
 
 		// Paid cloud model at 60%: should NOT stage
 		const cloud = createFakeExtensionHarness({
@@ -353,7 +372,7 @@ describe("PorkiPi extension synthetic-event harness (index.ts)", () => {
 		expect(cloud.stageBackgroundCompaction).not.toHaveBeenCalled();
 		await cloud.emit("session_shutdown");
 
-		// Local free model at 58% (>=55% band): triggers at 1200ms
+		// Local free model at 58% (>=55% band): triggers at 1200ms with full pre-warming enabled
 		const warm = createFakeExtensionHarness({ contextTokens: 152_000, contextWindow: 262_144 });
 		await warm.emit("session_start");
 		await warm.emit("tool_execution_start", {
@@ -365,7 +384,48 @@ describe("PorkiPi extension synthetic-event harness (index.ts)", () => {
 		expect(warm.stageBackgroundCompaction).not.toHaveBeenCalled();
 		await vi.advanceTimersByTimeAsync(200);
 		expect(warm.stageBackgroundCompaction).toHaveBeenCalledTimes(1);
+		expect(warm.stageBackgroundCompaction).toHaveBeenCalledWith({ allowDuringToolExecution: true });
 		await warm.emit("session_shutdown");
+
+		// Near-threshold (68% >= 62% grace band) with stage already past initial prefill (>= 1.5s elapsed):
+		// tool_execution_end waits up to bounded grace window so in-flight decode banks the checkpoint instead of aborting 2s early
+		const near = createFakeExtensionHarness({ contextTokens: 178_258, contextWindow: 262_144 });
+		let finishNearStage!: (ok: boolean) => void;
+		near.stageBackgroundCompaction.mockImplementation(() => {
+			near.setStagedStatus({ inFlight: true, staged: false });
+			return new Promise<boolean>((resolve) => {
+				finishNearStage = (ok) => {
+					near.setStagedStatus({ inFlight: false, staged: ok, summarizedEntries: ok ? 42 : 0 });
+					resolve(ok);
+				};
+			});
+		});
+		await near.emit("session_start");
+		near.abortBackgroundCompaction.mockClear();
+		await near.emit("tool_execution_start", {
+			toolCallId: "tc-near",
+			toolName: "bash",
+			args: { command: "npm run check" },
+		});
+		// 1.2s debounce starts stage, +2.0s elapsed puts stage past initial TTFT into summary decode
+		await vi.advanceTimersByTimeAsync(3200);
+		expect(near.stageBackgroundCompaction).toHaveBeenCalledTimes(1);
+
+		let endSettled = false;
+		const endPromise = near.emit("tool_execution_end", { toolCallId: "tc-near", toolName: "bash" }).then(() => {
+			endSettled = true;
+		});
+		await vi.advanceTimersByTimeAsync(1000);
+		expect(endSettled).toBe(false);
+		expect(near.abortBackgroundCompaction).not.toHaveBeenCalled();
+
+		// Stage finishes decoding 2.2s after tool exit -> banked cleanly before next turn begins!
+		finishNearStage(true);
+		await vi.advanceTimersByTimeAsync(50);
+		await endPromise;
+		expect(endSettled).toBe(true);
+		expect(near.ctx.getStagedCompactionStatus?.().staged).toBe(true);
+		await near.emit("session_shutdown");
 	});
 
 	it("manages compaction widget lifecycle across session_before_compact, progress, complete, and failure", async () => {
@@ -732,5 +792,275 @@ describe("PorkiPi extension synthetic-event harness (index.ts)", () => {
 
 		const exactReset = await provider.getSuggestions(["/reset"], 0, 6, { signal: controller.signal });
 		expect(exactReset?.items[0]?.value).toBe("reset");
+	});
+
+	it("correlates PREWARM to next TURN, retries aborted resume pre-warm only on unparked aborted turns, logs pw_head_mismatch, and keeps cross-turn redundancy warn-only", async () => {
+		const sessionFile = join(tempAgentDir, "session-corr.jsonl");
+		let resolveInitialPrewarm!: (ok: boolean) => void;
+		const h = createFakeExtensionHarness({
+			sessionFile,
+			contextTokens: 80_000,
+			contextWindow: 262_144,
+			branchEntries: [
+				{
+					id: "e1",
+					parentId: null,
+					type: "message",
+					message: { role: "user", content: [{ type: "text", text: "prior turn" }] },
+				},
+				{
+					id: "e2",
+					parentId: "e1",
+					type: "message",
+					message: {
+						role: "assistant",
+						content: [{ type: "text", text: "prior answer" }],
+						// Historical persisted 99.8% KV hit must NOT trick session_resume retry into thinking live VRAM is hot!
+						usage: { input: 100, output: 120, cacheRead: 66_000, cacheWrite: 0 },
+					},
+				},
+			],
+		});
+
+		// Enable watchdog=auto to prove cross-turn redundancy never auto-aborts a turn
+		h.prewarmLivePrefix
+			.mockImplementationOnce(() => {
+				h.setStagedStatus({
+					prewarmInFlight: true,
+					lastPrewarmSource: "session_resume",
+					lastPrewarmTokens: 66_100,
+				});
+				return new Promise<boolean>((resolve) => {
+					resolveInitialPrewarm = resolve;
+				});
+			})
+			.mockImplementationOnce(async () => {
+				h.setStagedStatus({
+					prewarmInFlight: false,
+					lastPrewarmSeq: 2,
+					lastPrewarmSource: "session_resume",
+					lastPrewarmOutcome: "parked",
+					lastPrewarmTokens: 66_100,
+					lastPrewarmDurationMs: 420,
+				});
+				return true;
+			});
+
+		await h.emit("session_start");
+		await h.runCommand("porkipi", "watchdog auto");
+		expect(h.prewarmLivePrefix).toHaveBeenCalledTimes(1);
+
+		// User starts typing/submitting Turn 1 before resume pre-warm finishes -> pre-warm aborts
+		await h.emit("before_agent_start", { systemPrompt: "Base prompt" });
+		resolveInitialPrewarm(false);
+		await Promise.resolve();
+		await Promise.resolve();
+
+		// User cancels Turn 1 mid-prefill (stopReason = "aborted", 0 KV verified)
+		await h.emit("before_provider_request", {});
+		await h.emit("message_end", {
+			message: {
+				role: "assistant",
+				stopReason: "aborted",
+				content: [],
+				usage: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+			},
+		});
+		await h.emit("agent_settled");
+		await Promise.resolve();
+		await Promise.resolve();
+
+		// agent_settled retries session_resume pre-warm once because Turn 1 aborted before parking the prefix
+		expect(h.prewarmLivePrefix).toHaveBeenCalledTimes(2);
+		expect(h.prewarmLivePrefix).toHaveBeenLastCalledWith({ delayMs: 650, source: "session_resume" });
+
+		// Now run a completed Turn 2 with server think/visible DFlash span timings + reasoning scratchpad
+		const scratchpad = [
+			"First we inspected packages/coding-agent/src/core/agent-session.ts around line 3590 to trace staged compaction resolution.",
+			"Next we verified that wasStagedPrewarmedHeadId must match currentHeadId before marking prewarmedAtSwap true during instant cutover.",
+			"Finally we confirmed that post_compact prewarmLivePrefix schedules an idle maxTokens 1 request when no queued messages remain.",
+			"Therefore the root cause of stale swap pre-warms is head advancement between post-stage pre-warm and auto-compaction trigger.",
+		].join(" ");
+		await h.emit("before_provider_request", {});
+		await h.emit("message_update", {
+			assistantMessageEvent: { type: "thinking_delta", delta: scratchpad },
+		});
+		await h.emit("message_update", {
+			assistantMessageEvent: { type: "text_delta", delta: "Implemented the fix cleanly." },
+		});
+		await h.emit("provider_stream_event", {
+			data: {
+				timings: {
+					prompt_n: 90,
+					prompt_reused_n: 66_100,
+					predicted_n: 240,
+					reasoning_n: 160,
+					predicted_ms: 6_000,
+					predicted_per_second: 40.0,
+					ttft_ms: 480,
+					dflash_rounds: 60,
+					dflash_drafted: 480,
+					dflash_accepted: 180,
+					dflash_think_rounds: 48,
+					dflash_think_drafted: 384,
+					dflash_think_accepted: 112,
+					think_decode_ms: 4_600,
+					dflash_vis_rounds: 12,
+					dflash_vis_drafted: 96,
+					dflash_vis_accepted: 68,
+					vis_decode_ms: 1_400,
+				},
+			},
+		});
+		await h.emit("message_end", {
+			message: {
+				role: "assistant",
+				stopReason: "stop",
+				content: [{ type: "text", text: "Implemented the fix cleanly." }],
+				usage: { input: 90, output: 240, cacheRead: 66_100, cacheWrite: 0 },
+			},
+		});
+		await h.emit("agent_settled");
+		// Completed turn must NOT schedule any further prewarmLivePrefix retry
+		expect(h.prewarmLivePrefix).toHaveBeenCalledTimes(2);
+
+		// Turn 3 re-derives the exact same scratchpad under watchdog=auto -> warn-only ALERT + th_dup, zero ctx.abort()!
+		await h.emit("before_provider_request", {});
+		await h.emit("message_update", {
+			assistantMessageEvent: { type: "thinking_delta", delta: `${scratchpad} Checking one extra line.` },
+		});
+		expect(h.abort).not.toHaveBeenCalled();
+		await h.emit("message_update", {
+			assistantMessageEvent: { type: "text_delta", delta: "Verified." },
+		});
+		await h.emit("message_end", {
+			message: {
+				role: "assistant",
+				stopReason: "stop",
+				content: [{ type: "text", text: "Verified." }],
+				usage: { input: 40, output: 180, cacheRead: 66_430, cacheWrite: 0 },
+			},
+		});
+
+		// session_compact with prewarmHeadMismatch=true logs pw_head_mismatch
+		await h.emit("session_compact", {
+			reason: "threshold",
+			willRetry: false,
+			stageResolution: "instant",
+			prewarmedAtSwap: false,
+			prewarmHeadMismatch: true,
+			prewarmScheduled: true,
+			compactionEntry: {
+				id: "cmp-head-mismatch",
+				tokensBefore: 184_000,
+				firstKeptEntryId: "e2",
+				summary: "Instant swap with head mismatch",
+			},
+		});
+
+		const records = readFileSync(join(tempAgentDir, "porkipi-worklog", "current.jsonl"), "utf8")
+			.trim()
+			.split("\n")
+			.map((l) => JSON.parse(l) as { k: string; t: string; m?: Record<string, any> });
+
+		const turnRecords = records.filter((r) => r.k === "TURN");
+		expect(turnRecords.length).toBeGreaterThanOrEqual(2);
+		const turn2 = turnRecords[0];
+		expect(turn2.m?.pw_src).toBe("session_resume");
+		expect(turn2.m?.pw_ok).toBe("parked");
+		expect(turn2.m?.kv).toBeGreaterThan(99);
+		expect(turn2.m?.df_th).toBeCloseTo((112 + 48) / 48, 2);
+		expect(turn2.m?.df_vis).toBeCloseTo((68 + 12) / 12, 2);
+		expect(turn2.m?.a_th).toBeLessThan(turn2.m?.a_vis);
+		expect(turn2.m?.tps_th).toBeGreaterThan(30);
+		expect(turn2.m?.tps_vis).toBeGreaterThan(50);
+
+		const turn3 = turnRecords[1];
+		expect(turn3.m?.th_dup).toBeGreaterThanOrEqual(70);
+		expect(records.some((r) => r.k === "ALERT" && r.t.includes("Cross-turn reasoning redundancy"))).toBe(true);
+		expect(records.some((r) => r.k === "COMPACT" && r.t.includes("pw_head_mismatch"))).toBe(true);
+
+		// Verify post_stage pre-warm during bash does NOT mis-correlate onto a pre-swap live turn,
+		// and instead correlates onto the post-swap turn after session_compact(prewarmedAtSwap=true).
+		h.setStagedStatus({
+			lastPrewarmSeq: 3,
+			lastPrewarmSource: "post_stage",
+			lastPrewarmOutcome: "parked",
+			lastPrewarmTokens: 28_000,
+			lastPrewarmDurationMs: 310,
+		});
+		await h.emit("before_provider_request", {});
+		await h.emit("message_end", {
+			message: {
+				role: "assistant",
+				stopReason: "stop",
+				content: [{ type: "text", text: "Pre-swap live turn." }],
+				usage: { input: 35, output: 40, cacheRead: 66_600, cacheWrite: 0 },
+			},
+		});
+		await h.emit("session_compact", {
+			reason: "threshold",
+			willRetry: false,
+			stageResolution: "instant",
+			prewarmedAtSwap: true,
+			prewarmHeadMismatch: false,
+			prewarmScheduled: false,
+			compactionEntry: {
+				id: "cmp-swap-ok",
+				tokensBefore: 184_000,
+				firstKeptEntryId: "e2",
+				summary: "Exact head instant swap",
+			},
+		});
+		// Aborted thinking turn right after swap must NOT overwrite previousTurnThinkingText with partial scratchpad
+		const freshProblemScratchpad = [
+			"Checking a brand new subsystem in packages/tui/src/autocomplete.ts to inspect prefix ranking behavior across slash commands.",
+			"Next we trace how fuzzy score weights interact with exact prefix prioritization when multiple commands share three characters.",
+			"Then we verify cursor column clamping when tab completion replaces a short prefix with a longer command token in place.",
+			"Finally we confirm unit test assertions cover exact match preservation alongside prefix ordering overrides.",
+		].join(" ");
+		await h.emit("before_provider_request", {});
+		await h.emit("message_update", {
+			assistantMessageEvent: { type: "thinking_delta", delta: freshProblemScratchpad },
+		});
+		await h.emit("message_end", {
+			message: {
+				role: "assistant",
+				stopReason: "aborted",
+				content: [],
+				usage: { input: 20, output: 90, cacheRead: 28_000, cacheWrite: 0 },
+			},
+		});
+		// Immediate retry of the same fresh problem succeeds with zero false-positive redundancy alert
+		const alertCountBeforeRetry = readFileSync(join(tempAgentDir, "porkipi-worklog", "current.jsonl"), "utf8")
+			.trim()
+			.split("\n")
+			.filter((l) => (JSON.parse(l) as { k: string }).k === "ALERT").length;
+		await h.emit("before_provider_request", {});
+		await h.emit("message_update", {
+			assistantMessageEvent: { type: "thinking_delta", delta: freshProblemScratchpad },
+		});
+		await h.emit("message_end", {
+			message: {
+				role: "assistant",
+				stopReason: "stop",
+				content: [{ type: "text", text: "Post-swap retry done." }],
+				usage: { input: 25, output: 95, cacheRead: 28_020, cacheWrite: 0 },
+			},
+		});
+
+		const finalRecords = readFileSync(join(tempAgentDir, "porkipi-worklog", "current.jsonl"), "utf8")
+			.trim()
+			.split("\n")
+			.map((l) => JSON.parse(l) as { k: string; t: string; m?: Record<string, any> });
+		const finalTurns = finalRecords.filter((r) => r.k === "TURN");
+		// finalTurns: [turn2, turn3, preSwapTurn, postSwapAbortedTurn, postSwapRetryTurn]
+		expect(finalTurns[2].m?.pw_src).toBeUndefined();
+		expect(finalTurns[3].m?.pw_src).toBe("post_stage");
+		expect(finalTurns[3].m?.pw_ok).toBe("parked");
+		expect(finalTurns[4].m?.th_dup).toBeUndefined();
+		expect(finalRecords.filter((r) => r.k === "ALERT")).toHaveLength(alertCountBeforeRetry);
+
+		await h.emit("session_shutdown");
 	});
 });

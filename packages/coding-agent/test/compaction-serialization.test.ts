@@ -1,10 +1,10 @@
-import { mkdirSync, rmSync } from "node:fs";
+import { mkdirSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { Agent } from "@earendil-works/pi-agent-core";
 import type { AssistantMessage, Message, Model } from "@earendil-works/pi-ai";
 import { createAssistantMessageEventStream } from "@earendil-works/pi-ai";
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import { AgentSession } from "../src/core/agent-session.ts";
 import { AuthStorage } from "../src/core/auth-storage.ts";
 import {
@@ -13,8 +13,10 @@ import {
 	compact,
 	computeMaxInstantStagedDeltaTokens,
 	DEFAULT_COMPACTION_SETTINGS,
+	generateSummaryWithUsage,
 	isLocalOpenAiSummarizationModel,
 	isPgxPrefixForkModel,
+	PGX_PREFIX_FORK_TTFT_TIMEOUT_MS,
 	prepareCompaction,
 	prepareCompactionForStaging,
 	resolveCompactionWithStage,
@@ -23,8 +25,10 @@ import {
 import { serializeConversation, stripFormattedFileOperations } from "../src/core/compaction/utils.ts";
 import { SessionManager } from "../src/core/session-manager.ts";
 import { SettingsManager } from "../src/core/settings-manager.ts";
+import { SYSTEM_PROMPT_APPEND_FILE_HEADER } from "../src/extensions/porkipi/helpers.ts";
+import porkipiExtension from "../src/extensions/porkipi/index.ts";
 import { createModelRegistry, getModelRuntime } from "./model-runtime-test-utils.ts";
-import { createTestResourceLoader } from "./utilities.ts";
+import { createTestExtensionsResult, createTestResourceLoader } from "./utilities.ts";
 
 describe("serializeConversation", () => {
 	it("should truncate long tool results", () => {
@@ -796,7 +800,7 @@ describe("Idle background compaction staging & instant swap", () => {
 		expect(pgxCall.ctx.messages.length).toBeGreaterThan(2);
 		expect(pgxCall.opts.toolChoice).toBe("none");
 		expect(pgxCall.opts.temperature).toBe(0);
-		expect(pgxCall.opts.maxTokens).toBe(2048);
+		expect(pgxCall.opts.maxTokens).toBe(1536);
 		expect(pgxCall.opts.reasoning).toBeUndefined();
 		expect(pgxCall.opts.headers["X-PorkiPi-Compaction-Fork"]).toBe("1");
 		expect(pgxCall.opts.headers["X-PorkiPi-Session-Effort"]).toBe("xhigh");
@@ -1207,23 +1211,443 @@ describe("Idle background compaction staging & instant swap", () => {
 			expect(session.getStagedCompactionStatus().lastPrewarmSource).toBe("post_compact");
 			expect(session.getStagedCompactionStatus().lastPrewarmOutcome).toBe("parked");
 
-			// 5. Add more turns, stage + pre-warm, then compact() -> stageResolution="instant", prewarmedAtSwap=true, 0 redundant post_compact pre-warms
+			// 5. Add more turns, verify reverse preemption (post_stage cancels pending live timer cleanly) and forward yield
+			// (prewarmLivePrefix yields while a post_stage timer is armed - 47da4c3 invariant),
+			// then stage + pre-warm -> compact() -> stageResolution="instant", prewarmedAtSwap=true, 0 redundant post_compact pre-warms
+			populateSession(sm, 6, 8000);
+			prewarmCalls.length = 0;
+			const pendingLivePrewarm = session.prewarmLivePrefix({ delayMs: 5000, source: "session_resume" });
+			expect(await session.stageBackgroundCompaction({ allowDuringToolExecution: true })).toBe(true);
+			expect(await pendingLivePrewarm).toBe(false);
+			// While the 350ms post_stage pre-warm timer is armed, prewarmLivePrefix must return false and preserve the post_stage timer!
+			expect(await session.prewarmLivePrefix({ delayMs: 0, source: "session_resume" })).toBe(false);
+			expect(prewarmCalls).toHaveLength(0);
+			await new Promise((r) => setTimeout(r, 500));
+			expect(prewarmCalls).toHaveLength(1);
+			expect(session.getStagedCompactionStatus().prewarmed).toBe(true);
+			expect(session.getStagedCompactionStatus().lastPrewarmSource).toBe("post_stage");
+
+			const instantCompact = await session.compact();
+			expect(instantCompact.stageResolution).toBe("instant");
+			expect(instantCompact.prewarmedAtSwap).toBe(true);
+			expect(instantCompact.prewarmHeadMismatch).toBe(false);
+			await new Promise((r) => setTimeout(r, 800));
+			expect(prewarmCalls).toHaveLength(1); // No redundant post_compact prewarm when exact branch was already parked
+
+			// 6. When a small message appends after post_stage pre-warm parks (within maxInstantDelta),
+			// compact() still swaps instantly (stageResolution="instant") while flagging prewarmHeadMismatch=true
+			// and scheduling a post_compact pre-warm for the updated head.
 			populateSession(sm, 6, 8000);
 			prewarmCalls.length = 0;
 			expect(await session.stageBackgroundCompaction({ allowDuringToolExecution: true })).toBe(true);
 			await new Promise((r) => setTimeout(r, 500));
 			expect(prewarmCalls).toHaveLength(1);
 			expect(session.getStagedCompactionStatus().prewarmed).toBe(true);
-
-			const instantCompact = await session.compact();
-			expect(instantCompact.stageResolution).toBe("instant");
-			expect(instantCompact.prewarmedAtSwap).toBe(true);
+			sm.appendMessage({
+				role: "user",
+				content: [{ type: "text", text: "tiny post-prewarm follow-up note" }],
+				timestamp: Date.now(),
+			});
+			const mismatchCompact = await session.compact();
+			expect(mismatchCompact.stageResolution).toBe("instant");
+			expect(mismatchCompact.prewarmedAtSwap).toBe(false);
+			expect(mismatchCompact.prewarmHeadMismatch).toBe(true);
 			await new Promise((r) => setTimeout(r, 800));
-			expect(prewarmCalls).toHaveLength(1); // No redundant post_compact prewarm when exact branch was already parked
+			expect(prewarmCalls).toHaveLength(2);
+			expect(session.getStagedCompactionStatus().lastPrewarmSource).toBe("post_compact");
 
 			session.dispose();
 		} finally {
 			rmSync(tempDir, { recursive: true, force: true });
 		}
+	});
+
+	it("aligns saved /system replace and append overrides through real ExtensionRunner.emitContext (context_with_system) across live turns, idle stages, pre-warms, and foreground compact()", async () => {
+		for (const mode of ["replace", "append"] as const) {
+			const tempDir = join(tmpdir(), `pi-real-ext-sys-${mode}-${Date.now()}`);
+			mkdirSync(tempDir, { recursive: true });
+			vi.stubEnv("PI_CODING_AGENT_DIR", tempDir);
+			try {
+				const customText =
+					mode === "replace"
+						? "Custom 500-tok PorkiPi prompt override replacing stock 7.5k system prompt."
+						: "Always keep answers direct and preserve token-0 KV prefix parity.";
+				const promptFileContent =
+					mode === "replace" ? `${customText}\n` : `${SYSTEM_PROMPT_APPEND_FILE_HEADER}\n\n${customText}\n`;
+				writeFileSync(join(tempDir, "porkipi-system-prompt.md"), promptFileContent, "utf-8");
+
+				const basePrompt = "Built-in default coding-agent system prompt header.";
+				const sm = SessionManager.inMemory();
+				sm.appendMessage({
+					role: "system",
+					content: basePrompt,
+					toolsAdded: [
+						{
+							name: "bash",
+							description: "Execute bash",
+							parameters: { type: "object", properties: { command: { type: "string" } } } as any,
+						},
+					],
+					timestamp: 900,
+				});
+				populateSession(sm, 3, 8000);
+				// Mid-session system patch adds a second tool declaration (e.g. MCP tool)
+				sm.appendMessage({
+					role: "system",
+					content: "",
+					toolsAdded: [
+						{
+							name: "read",
+							description: "Read file",
+							parameters: { type: "object", properties: { path: { type: "string" } } } as any,
+						},
+					],
+					timestamp: 950,
+				});
+				populateSession(sm, 3, 8000);
+
+				const settingsManager = SettingsManager.inMemory({
+					compaction: { enabled: false, reserveTokens: 16384, keepRecentTokens: 8000 },
+				});
+				const authStorage = AuthStorage.create(join(tempDir, "auth.json"));
+				await authStorage.modify("pgx", async () => ({ type: "api_key", key: "test-key" }));
+				const modelRegistry = await createModelRegistry(authStorage, tempDir);
+				modelRegistry.registerProvider("pgx", {
+					baseUrl: pgxModel.baseUrl,
+					apiKey: "test-key",
+					api: "openai-completions",
+				});
+
+				const seenCalls: Array<{ kind: string; sysContent: string; toolNames: string[] }> = [];
+				const customStreamFn = (_model: Model<any>, ctx: any, opts: any) => {
+					const kind =
+						opts?.headers?.["X-PorkiPi-Prewarm"] === "1"
+							? "prewarm"
+							: opts?.headers?.["X-PorkiPi-Compaction-Fork"] === "1"
+								? "fork"
+								: "live";
+					const sys = ctx.messages[0];
+					seenCalls.push({
+						kind,
+						sysContent: typeof sys?.content === "string" ? sys.content : JSON.stringify(sys?.content),
+						toolNames: (sys?.toolsAdded ?? []).map((t: { name: string }) => t.name),
+					});
+					const stream = createAssistantMessageEventStream();
+					queueMicrotask(() => {
+						stream.push({
+							type: "done",
+							reason: "stop",
+							message: {
+								role: "assistant",
+								content: [{ type: "text", text: "## Goal\nToken-0 aligned checkpoint" }],
+								api: "openai-completions",
+								provider: "pgx",
+								model: pgxModel.id,
+								usage: zeroUsage,
+								stopReason: "stop",
+								timestamp: Date.now(),
+							},
+						});
+					});
+					return stream;
+				};
+
+				const extensionsResult = await createTestExtensionsResult([porkipiExtension], tempDir);
+				const sessionRef: { current?: AgentSession } = {};
+				const agent = new Agent({
+					streamFn: customStreamFn as any,
+					transformContext: async (messages) => {
+						const runner = sessionRef.current?.extensionRunner;
+						return runner ? runner.emitContext(messages) : messages;
+					},
+					initialState: {
+						model: pgxModel,
+						thinkingLevel: "xhigh",
+						systemPrompt: basePrompt,
+						tools: [],
+					},
+				});
+
+				const session = new AgentSession({
+					agent,
+					cwd: tempDir,
+					sessionManager: sm,
+					settingsManager,
+					modelRuntime: getModelRuntime(modelRegistry),
+					resourceLoader: createTestResourceLoader({ extensionsResult }),
+				});
+				sessionRef.current = session;
+				await session.bindExtensions({});
+
+				// 1. Idle session_resume pre-warm (outside any active agent run!)
+				expect(await session.prewarmLivePrefix({ delayMs: 0, source: "session_resume" })).toBe(true);
+
+				// 2. Active live agent turn (before_agent_start + _runSystemPromptOptions active)
+				await session.prompt("Verify live turn system prompt");
+
+				// 3. Early tool-downtime stage with skipPrewarm=true (banks checkpoint, 0 post-stage pre-warms)
+				const prewarmCountBeforeSkipStage = seenCalls.filter((c) => c.kind === "prewarm").length;
+				expect(await session.stageBackgroundCompaction({ allowDuringToolExecution: true, skipPrewarm: true })).toBe(
+					true,
+				);
+				await new Promise((r) => setTimeout(r, 450));
+				expect(session.getStagedCompactionStatus().staged).toBe(true);
+				expect(session.getStagedCompactionStatus().prewarmed).toBe(false);
+				expect(seenCalls.filter((c) => c.kind === "prewarm")).toHaveLength(prewarmCountBeforeSkipStage);
+
+				// 4. Idle stage + post-stage pre-warm after clearing stage (outside active run!)
+				session.clearStagedCompaction();
+				expect(await session.stageBackgroundCompaction({ allowDuringToolExecution: true })).toBe(true);
+				await new Promise((r) => setTimeout(r, 450));
+				expect(session.getStagedCompactionStatus().prewarmed).toBe(true);
+
+				// 5. Foreground compact() with no stage (outside active run!)
+				session.clearStagedCompaction();
+				const fgCompact = await session.compact();
+				expect(fgCompact.stageResolution).toBe("no_stage");
+
+				const liveHeader = seenCalls.find((c) => c.kind === "live");
+				expect(liveHeader).toBeDefined();
+				expect(liveHeader!.sysContent).toContain(customText);
+				if (mode === "replace") {
+					expect(liveHeader!.sysContent).toBe(customText);
+				} else {
+					expect(liveHeader!.sysContent).toContain("You are a coding assistant running inside pi");
+					expect(liveHeader!.sysContent).toContain("## Custom Instructions (PorkiPi /system)");
+				}
+
+				// Every single fork and pre-warm call (idle or active) MUST match the live turn's token-0 system prompt byte-for-byte
+				for (const call of seenCalls) {
+					expect(call.sysContent).toBe(liveHeader!.sysContent);
+				}
+				// Idle pre-live calls before session.prompt() also preserved both aggregated tools from system_0 + system_patch_2
+				expect(seenCalls[0].toolNames).toEqual(["bash", "read"]);
+
+				session.dispose();
+			} finally {
+				vi.unstubAllEnvs();
+				rmSync(tempDir, { recursive: true, force: true });
+			}
+		}
+	});
+
+	it("aborts stalled >=48k PGX prefix-fork cold KV misses after post-HTTP-200 TTFT ceiling and falls back to plain-text serialization without false-triggering on pre-start model wake", async () => {
+		expect(PGX_PREFIX_FORK_TTFT_TIMEOUT_MS).toBe(12_000);
+		const testTtftTimeoutMs = 70;
+		const multimodalPgxModel: Model<"openai-completions"> = {
+			...pgxModel,
+			input: ["text", "image"],
+		};
+		const sm = SessionManager.inMemory();
+		sm.appendMessage({
+			role: "system",
+			content: "PorkiPi Custom System Prompt",
+			timestamp: 900,
+		});
+		// Populate > 60k tokens plus an inline base64 image toolResult
+		populateSession(sm, 6, 15_000);
+		sm.appendMessage({
+			role: "assistant",
+			content: [{ type: "toolCall", id: "tc-img", name: "read", arguments: { path: "/tmp/chart.jpg" } }],
+			api: "openai-completions",
+			provider: "pgx",
+			model: multimodalPgxModel.id,
+			usage: {
+				...zeroUsage,
+				input: 1200,
+				cacheRead: 72_000,
+				totalTokens: 73_200,
+			},
+			stopReason: "toolUse",
+			timestamp: 8000,
+		});
+		sm.appendMessage({
+			role: "toolResult",
+			toolCallId: "tc-img",
+			toolName: "read",
+			content: [
+				{ type: "text", text: "Read image file /tmp/chart.jpg [image/jpeg]" },
+				{ type: "image", data: "AAAA".repeat(1024), mimeType: "image/jpeg" },
+			],
+			isError: false,
+			timestamp: 8001,
+		});
+		populateSession(sm, 2, 15_000);
+
+		const prep = prepareCompaction(sm.getBranch(), { ...DEFAULT_COMPACTION_SETTINGS, keepRecentTokens: 12_000 });
+		expect(prep).toBeDefined();
+
+		// 1. Cold KV miss after HTTP 200 ("start" arrives, then 0 tokens past TTFT ceiling) -> aborts fork and completes via text-only fallback
+		const seenRequests: Array<{ isFork: boolean; hasImage: boolean; aborted: boolean }> = [];
+		const stalledForkStreamFn = (_model: Model<any>, ctx: any, opts: any) => {
+			const isFork = opts?.headers?.["X-PorkiPi-Compaction-Fork"] === "1";
+			const hasImage = ctx.messages.some(
+				(m: any) => Array.isArray(m.content) && m.content.some((b: any) => b?.type === "image"),
+			);
+			const rec = { isFork, hasImage, aborted: false };
+			seenRequests.push(rec);
+			const stream = createAssistantMessageEventStream();
+			if (isFork) {
+				queueMicrotask(() => {
+					stream.push({
+						type: "start",
+						partial: {
+							role: "assistant",
+							content: [],
+							api: "openai-completions",
+							provider: "pgx",
+							model: multimodalPgxModel.id,
+							usage: zeroUsage,
+							stopReason: "stop",
+							timestamp: Date.now(),
+						},
+					});
+				});
+				opts?.signal?.addEventListener("abort", () => {
+					rec.aborted = true;
+					stream.push({
+						type: "error",
+						reason: "aborted",
+						error: {
+							role: "assistant",
+							content: [],
+							api: "openai-completions",
+							provider: "pgx",
+							model: multimodalPgxModel.id,
+							usage: zeroUsage,
+							stopReason: "aborted",
+							errorMessage: "Request was aborted",
+							timestamp: Date.now(),
+						},
+					});
+				});
+				return stream;
+			}
+			queueMicrotask(() => {
+				stream.push({
+					type: "done",
+					reason: "stop",
+					message: {
+						role: "assistant",
+						content: [{ type: "text", text: "## Goal\nFast text-only fallback checkpoint" }],
+						api: "openai-completions",
+						provider: "pgx",
+						model: multimodalPgxModel.id,
+						usage: zeroUsage,
+						stopReason: "stop",
+						timestamp: Date.now(),
+					},
+				});
+			});
+			return stream;
+		};
+
+		const summaryRes = await generateSummaryWithUsage(
+			prep!.messagesToSummarize,
+			multimodalPgxModel,
+			undefined,
+			"test-key",
+			undefined,
+			undefined,
+			undefined,
+			prep!.previousSummary,
+			"off",
+			stalledForkStreamFn as any,
+			undefined,
+			{ enabled: false, maxRetries: 0, baseDelayMs: 0 },
+			undefined,
+			undefined,
+			{
+				messages: prep!.prefixForkMessages!,
+				sessionThinkingLevel: "xhigh",
+				includesPreviousSummary: prep!.prefixIncludesPreviousSummary,
+				recentBoundaryAnchor: prep!.prefixRecentBoundaryAnchor,
+				ttftTimeoutMs: testTtftTimeoutMs,
+			},
+		);
+
+		expect(summaryRes.text).toContain("Fast text-only fallback checkpoint");
+		expect(seenRequests).toHaveLength(2);
+		expect(seenRequests[0]).toEqual({ isFork: true, hasImage: true, aborted: true });
+		expect(seenRequests[1]).toEqual({ isFork: false, hasImage: false, aborted: false });
+
+		// 2. Slow gate.py model wake BEFORE HTTP 200 ("start" delayed 2x longer than ttftTimeoutMs), followed by fast KV-hit TTFT -> does NOT trigger fallback
+		let wakeCallCount = 0;
+		const slowWakeStreamFn = (_model: Model<any>, _ctx: any, _opts: any) => {
+			wakeCallCount += 1;
+			const stream = createAssistantMessageEventStream();
+			setTimeout(() => {
+				stream.push({
+					type: "start",
+					partial: {
+						role: "assistant",
+						content: [],
+						api: "openai-completions",
+						provider: "pgx",
+						model: multimodalPgxModel.id,
+						usage: zeroUsage,
+						stopReason: "stop",
+						timestamp: Date.now(),
+					},
+				});
+				setTimeout(() => {
+					stream.push({
+						type: "text_delta",
+						contentIndex: 0,
+						delta: "## Goal\nWarm KV fork",
+						partial: {
+							role: "assistant",
+							content: [{ type: "text", text: "## Goal\nWarm KV fork" }],
+							api: "openai-completions",
+							provider: "pgx",
+							model: multimodalPgxModel.id,
+							usage: zeroUsage,
+							stopReason: "stop",
+							timestamp: Date.now(),
+						},
+					});
+					stream.push({
+						type: "done",
+						reason: "stop",
+						message: {
+							role: "assistant",
+							content: [{ type: "text", text: "## Goal\nWarm KV fork" }],
+							api: "openai-completions",
+							provider: "pgx",
+							model: multimodalPgxModel.id,
+							usage: zeroUsage,
+							stopReason: "stop",
+							timestamp: Date.now(),
+						},
+					});
+				}, 10);
+			}, testTtftTimeoutMs * 2);
+			return stream;
+		};
+
+		const wakeRes = await generateSummaryWithUsage(
+			prep!.messagesToSummarize,
+			multimodalPgxModel,
+			undefined,
+			"test-key",
+			undefined,
+			undefined,
+			undefined,
+			prep!.previousSummary,
+			"off",
+			slowWakeStreamFn as any,
+			undefined,
+			{ enabled: false, maxRetries: 0, baseDelayMs: 0 },
+			undefined,
+			undefined,
+			{
+				messages: prep!.prefixForkMessages!,
+				sessionThinkingLevel: "xhigh",
+				ttftTimeoutMs: testTtftTimeoutMs,
+			},
+		);
+
+		expect(wakeRes.text).toBe("## Goal\nWarm KV fork");
+		expect(wakeCallCount).toBe(1);
 	});
 });

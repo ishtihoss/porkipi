@@ -8,6 +8,7 @@
 import type { AgentMessage, StreamFn, ThinkingLevel } from "@earendil-works/pi-agent-core";
 import {
 	contentText,
+	createAssistantMessageEventStream,
 	getCurrentSystemMessage,
 	normalizeContext,
 	type RetryCallbacks,
@@ -23,7 +24,7 @@ import type {
 	TranscriptContext,
 	Usage,
 } from "@earendil-works/pi-ai/compat";
-import { completeSimple } from "@earendil-works/pi-ai/compat";
+import { completeSimple, streamSimple } from "@earendil-works/pi-ai/compat";
 import { convertToLlm, createCompactionSummaryMessage } from "../messages.ts";
 import {
 	buildSessionProjection,
@@ -125,6 +126,8 @@ export interface CompactionResult<T = unknown> {
 	stageResolution?: CompactionStageResolutionKind;
 	/** True when an exact post-stage KV pre-warm was already parked in unified RAM at swap time. */
 	prewarmedAtSwap?: boolean;
+	/** True when a post-stage KV pre-warm completed earlier, but subsequent entries advanced the branch head before swap. */
+	prewarmHeadMismatch?: boolean;
 }
 
 // ============================================================================
@@ -672,6 +675,8 @@ export interface PrefixForkOptions {
 	includesPreviousSummary?: boolean;
 	/** Snippet identifying the first kept recent-tail message so the checkpoint focuses prior to it. */
 	recentBoundaryAnchor?: string;
+	/** Optional post-HTTP-200 TTFT ceiling override in milliseconds (defaults to `PGX_PREFIX_FORK_TTFT_TIMEOUT_MS`). */
+	ttftTimeoutMs?: number;
 }
 
 function createSummarizationOptions(
@@ -771,6 +776,12 @@ export async function generateSummary(
 	).text;
 }
 
+/** Post-HTTP-200 TTFT ceiling for large PGX prefix-fork compactions before falling back to pruned plain-text serialization. */
+export const PGX_PREFIX_FORK_TTFT_TIMEOUT_MS = 12_000;
+
+/** Minimum estimated prefix tokens where a cold KV miss on raw multimodal history falls back to plain-text serialization. */
+export const PGX_PREFIX_FORK_FALLBACK_MIN_TOKENS = 48_000;
+
 /** Build the provider context for a standalone summary request. */
 function buildSummarizationContext(promptText: string): TranscriptContext {
 	return normalizeContext({
@@ -783,6 +794,26 @@ function buildSummarizationContext(promptText: string): TranscriptContext {
 			},
 		],
 	});
+}
+
+/** Build pruned plain-text serialized conversation context (strips inline base64 images and caps large tool blobs). */
+function buildSerializedSummarizationContext(
+	currentMessages: AgentMessage[],
+	customInstructions: string | undefined,
+	previousSummary: string | undefined,
+): TranscriptContext {
+	let basePrompt = previousSummary ? UPDATE_SUMMARIZATION_PROMPT : SUMMARIZATION_PROMPT;
+	if (customInstructions) {
+		basePrompt = `${basePrompt}\n\nAdditional focus: ${customInstructions}`;
+	}
+	const llmMessages = convertToLlm(currentMessages);
+	const conversationText = serializeConversation(llmMessages);
+	let promptText = `<conversation>\n${conversationText}\n</conversation>\n\n`;
+	if (previousSummary) {
+		promptText += `<previous-summary>\n${previousSummary}\n</previous-summary>\n\n`;
+	}
+	promptText += basePrompt;
+	return buildSummarizationContext(promptText);
 }
 
 /** Generate or update a conversation summary and return its provider usage. */
@@ -827,8 +858,8 @@ export async function generateSummaryWithUsage(
 			forkInstructions = `${forkInstructions}\n\nAdditional focus: ${customInstructions}`;
 		}
 		const conciseBudgetDirective =
-			"Keep the entire checkpoint tight and high-signal (~200-400 words total across all sections; 1-4 crisp bullets per section, or '(none)' if empty — NEVER dump raw logs or exceed 1,200 words). Always preserve exact file:line locations, numeric/port/host/account/memory constraints, hex/error sentinels, confirmed root causes, and explicitly rejected designs.";
-		const forkPromptText = `[COMPACTION CHECKPOINT REQUEST — DO NOT CONTINUE THE CONVERSATION OR CALL TOOLS]\n\n${SUMMARIZATION_SYSTEM_PROMPT}\n\n${forkInstructions}\n\n${conciseBudgetDirective}`;
+			"Keep the entire checkpoint tight and high-signal (~180-320 words total across all sections; 1-3 crisp bullets per section, or '(none)' if empty - NEVER dump raw logs or exceed 550 words). Always preserve exact file:line locations, numeric/port/host/account/memory constraints, hex/error sentinels, confirmed root causes, and explicitly rejected designs.";
+		const forkPromptText = `[COMPACTION CHECKPOINT REQUEST - DO NOT CONTINUE THE CONVERSATION OR CALL TOOLS]\n\n${SUMMARIZATION_SYSTEM_PROMPT}\n\n${forkInstructions}\n\n${conciseBudgetDirective}`;
 		const prefixLlmMessages = convertToLlm(prefixFork.messages);
 		requestContext = normalizeContext({
 			messages: [
@@ -847,24 +878,7 @@ export async function generateSummaryWithUsage(
 		};
 		forceNoTools = true;
 	} else {
-		// Use update prompt if we have a previous summary, otherwise initial prompt
-		let basePrompt = previousSummary ? UPDATE_SUMMARIZATION_PROMPT : SUMMARIZATION_PROMPT;
-		if (customInstructions) {
-			basePrompt = `${basePrompt}\n\nAdditional focus: ${customInstructions}`;
-		}
-
-		// Serialize conversation to text so model doesn't try to continue it
-		// Convert to LLM messages first (handles custom types like bashExecution, custom, etc.)
-		const llmMessages = convertToLlm(currentMessages);
-		const conversationText = serializeConversation(llmMessages);
-
-		// Build the prompt with conversation wrapped in tags
-		let promptText = `<conversation>\n${conversationText}\n</conversation>\n\n`;
-		if (previousSummary) {
-			promptText += `<previous-summary>\n${previousSummary}\n</previous-summary>\n\n`;
-		}
-		promptText += basePrompt;
-		requestContext = buildSummarizationContext(promptText);
+		requestContext = buildSerializedSummarizationContext(currentMessages, customInstructions, previousSummary);
 	}
 
 	const completionOptions = createSummarizationOptions(
@@ -878,12 +892,122 @@ export async function generateSummaryWithUsage(
 	);
 	if (forceNoTools) {
 		completionOptions.toolChoice = "none";
-		// Bound prefix-forked checkpoint output to 2048 tokens (~3x a 400-word checkpoint) so iterative
-		// compactions stay < 15s and can never enter multi-minute greedy repetition / snowball loops.
-		completionOptions.maxTokens = 2048;
+		// Bound prefix-forked checkpoint output to 1536 tokens (~3x a 300-word checkpoint) so background
+		// stages finish inside short tool/idle windows and never enter multi-minute snowball loops.
+		completionOptions.maxTokens = 1536;
 	}
 
-	const response = await completeSummarization(model, requestContext, completionOptions, streamFn, retry, callbacks);
+	let response: AssistantMessage;
+	let estimatedForkTokens = 0;
+	if (canUsePrefixFork && prefixFork) {
+		let charEstimatedTokens = 0;
+		for (const msg of prefixFork.messages) {
+			charEstimatedTokens += estimateTokens(msg);
+		}
+		estimatedForkTokens = Math.max(estimateContextTokens(prefixFork.messages).tokens, charEstimatedTokens);
+	}
+	if (canUsePrefixFork && prefixFork && estimatedForkTokens >= PGX_PREFIX_FORK_FALLBACK_MIN_TOKENS) {
+		const forkAbort = new AbortController();
+		const onParentAbort = () => forkAbort.abort();
+		if (signal?.aborted) {
+			forkAbort.abort();
+		} else {
+			signal?.addEventListener("abort", onParentAbort, { once: true });
+		}
+		let forkTtftTimedOut = false;
+		const ttftTimeoutMs = Math.max(1, prefixFork.ttftTimeoutMs ?? PGX_PREFIX_FORK_TTFT_TIMEOUT_MS);
+		let ttftTimer: ReturnType<typeof setTimeout> | undefined;
+		const clearTtftTimer = () => {
+			if (ttftTimer !== undefined) {
+				clearTimeout(ttftTimer);
+				ttftTimer = undefined;
+			}
+		};
+		const armTtftTimer = () => {
+			if (ttftTimer !== undefined || forkAbort.signal.aborted || signal?.aborted) return;
+			ttftTimer = setTimeout(() => {
+				ttftTimer = undefined;
+				if (!signal?.aborted && !forkAbort.signal.aborted) {
+					forkTtftTimedOut = true;
+					forkAbort.abort();
+				}
+			}, ttftTimeoutMs);
+		};
+		const baseForkStreamFn: StreamFn = streamFn ?? streamSimple;
+		const guardedForkStreamFn: StreamFn = async (streamModel, streamContext, streamOptions) => {
+			clearTtftTimer();
+			const prevOnResponse = streamOptions?.onResponse;
+			const nextOptions: SimpleStreamOptions = {
+				...streamOptions,
+				onResponse: async (res, resModel) => {
+					await prevOnResponse?.(res, resModel);
+					if (res.status >= 200 && res.status < 300) {
+						armTtftTimer();
+					}
+				},
+			};
+			const rawStream = await baseForkStreamFn(streamModel, streamContext, nextOptions);
+			const guardedStream = createAssistantMessageEventStream();
+			void (async () => {
+				try {
+					for await (const ev of rawStream) {
+						if (ev.type === "start") {
+							armTtftTimer();
+						} else {
+							clearTtftTimer();
+						}
+						guardedStream.push(ev);
+					}
+					clearTtftTimer();
+					guardedStream.end(await rawStream.result());
+				} catch {
+					clearTtftTimer();
+				}
+			})();
+			return guardedStream;
+		};
+		let forkResponse: AssistantMessage | undefined;
+		try {
+			forkResponse = await completeSummarization(
+				model,
+				requestContext,
+				{ ...completionOptions, signal: forkAbort.signal },
+				guardedForkStreamFn,
+				retry,
+				callbacks,
+			);
+		} catch (err) {
+			if (!forkTtftTimedOut || signal?.aborted) {
+				throw err;
+			}
+		} finally {
+			clearTtftTimer();
+			signal?.removeEventListener("abort", onParentAbort);
+		}
+		if (forkTtftTimedOut && !signal?.aborted) {
+			const fallbackContext = buildSerializedSummarizationContext(
+				currentMessages,
+				customInstructions,
+				previousSummary,
+			);
+			const fallbackOptions = createSummarizationOptions(
+				model,
+				apiKey,
+				headers,
+				env,
+				signal,
+				thinkingLevel,
+				sessionId,
+			);
+			response = await completeSummarization(model, fallbackContext, fallbackOptions, streamFn, retry, callbacks);
+		} else if (forkResponse) {
+			response = forkResponse;
+		} else {
+			throw new Error("Summarization failed: prefix-fork stream ended without a response");
+		}
+	} else {
+		response = await completeSummarization(model, requestContext, completionOptions, streamFn, retry, callbacks);
+	}
 
 	const failure = getSummarizationFailure(response, "Summarization");
 	if (failure) {

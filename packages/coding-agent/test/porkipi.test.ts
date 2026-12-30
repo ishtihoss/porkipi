@@ -17,9 +17,12 @@ import {
 	computeKvMemoryStats,
 	computeRetrievalSyncDelta,
 	computeRooflineStats,
+	computeSpanDflashMetrics,
 	computeTokenEntropyFromTopLogprobs,
 	computeToolDowntimeStagePercent,
+	computeToolPrewarmStagePercent,
 	DEFAULT_PORKIPI_CONFIG,
+	detectCrossTurnReasoningRedundancy,
 	detectModelProfile,
 	detectReasoningLoop,
 	EXPLAIN_TABS,
@@ -33,6 +36,7 @@ import {
 	inspectBashCommandMeta,
 	isNewerSemver,
 	isRetrievalSyncEligibleModel,
+	MIN_TOOL_STAGE_CONTEXT_TOKENS,
 	normalizePorkiPiConfig,
 	normalizeSystemPromptOverride,
 	PORKIPI_VERSION,
@@ -894,18 +898,21 @@ describe("PorkiPi PGX / Muse extension helpers", () => {
 		expect(KEYBINDINGS["app.system.applySession"].defaultKeys).toEqual(["ctrl+enter", "alt+enter"]);
 		expect(KEYBINDINGS["app.system.reset"].defaultKeys).toBe("ctrl+r");
 
-		// 55% idle background compaction staging threshold & 45% tool-downtime threshold for 70% auto-compaction
+		// 55% idle background compaction staging threshold, 45% post-stage KV pre-warm band, & 20% (>=36k tok) tool-downtime threshold for 70% auto-compaction
 		expect(computeBackgroundStagePercent(70)).toBe(55);
 		expect(computeBackgroundStagePercent(0)).toBe(0);
 		expect(computeBackgroundStagePercent(25)).toBe(15);
-		expect(computeToolDowntimeStagePercent(70)).toBe(45);
+		expect(computeToolPrewarmStagePercent(70)).toBe(45);
+		expect(computeToolPrewarmStagePercent(0)).toBe(0);
+		expect(computeToolDowntimeStagePercent(70)).toBe(20);
 		expect(computeToolDowntimeStagePercent(0)).toBe(0);
 		expect(computeToolDowntimeStagePercent(30)).toBe(15);
+		expect(MIN_TOOL_STAGE_CONTEXT_TOKENS).toBe(36_000);
 		expect(
 			shouldTriggerBackgroundStage({
 				autoCompactPercent: 70,
-				contextPercent: 46.5,
-				contextTokens: 121_900,
+				contextPercent: 21.7,
+				contextTokens: 57_000,
 				contextWindow: 262_144,
 				sawCompletedAssistantTurn: true,
 				isIdle: true,
@@ -917,8 +924,8 @@ describe("PorkiPi PGX / Muse extension helpers", () => {
 		expect(
 			shouldTriggerBackgroundStage({
 				autoCompactPercent: 70,
-				contextPercent: 44.0,
-				contextTokens: 115_300,
+				contextPercent: 18.3,
+				contextTokens: 48_000,
 				contextWindow: 262_144,
 				sawCompletedAssistantTurn: true,
 				isIdle: true,
@@ -927,6 +934,32 @@ describe("PorkiPi PGX / Muse extension helpers", () => {
 				mode: "tool",
 			}),
 		).toBe(false);
+		expect(
+			shouldTriggerBackgroundStage({
+				autoCompactPercent: 70,
+				contextPercent: 30.5,
+				contextTokens: 20_000,
+				contextWindow: 65_536,
+				sawCompletedAssistantTurn: true,
+				isIdle: true,
+				hasPendingMessages: false,
+				inFlight: false,
+				mode: "tool",
+			}),
+		).toBe(false);
+		expect(
+			shouldTriggerBackgroundStage({
+				autoCompactPercent: 70,
+				contextPercent: 58.0,
+				contextTokens: 38_000,
+				contextWindow: 65_536,
+				sawCompletedAssistantTurn: true,
+				isIdle: true,
+				hasPendingMessages: false,
+				inFlight: false,
+				mode: "tool",
+			}),
+		).toBe(true);
 		expect(resolveRetrievalStatusUrl("http://thinkstationpgx-023f.local:8432/v1")).toBe(
 			"http://thinkstationpgx-023f.local:8432/v1/retrieval/status",
 		);
@@ -1068,6 +1101,33 @@ describe("PorkiPi PGX / Muse extension helpers", () => {
 		expect(readyUi?.badgeLabel).toBe("KV READY");
 		expect(readyUi?.activeOnGpu).toBe(false);
 
+		const textStagedUi = formatToolBgCompactionStatus("bash", {
+			inFlight: false,
+			prewarmInFlight: false,
+			staged: true,
+			prewarmed: false,
+			autoCompactPercent: 70,
+		});
+		expect(textStagedUi?.badgeLabel).toBe("STAGE READY");
+		expect(textStagedUi?.statusMessage).toBe("checkpoint staged (/compact 0ms)");
+		expect(textStagedUi?.activeOnGpu).toBe(false);
+
+		expect(
+			buildLearningMicroInsight(undefined, 0, {
+				phase: "tool",
+				activeToolName: "bash",
+				contextTokens: 57_000,
+				contextWindow: 262_144,
+				bgCompaction: {
+					inFlight: false,
+					prewarmInFlight: false,
+					staged: false,
+					prewarmed: false,
+					autoCompactPercent: 70,
+				},
+			}),
+		).toBe("[TOOL: bash] 57k KV cached in VRAM while host runs bash; tool output returns to Prefill next");
+
 		expect(
 			buildLearningMicroInsight(undefined, 0, {
 				phase: "idle",
@@ -1080,5 +1140,113 @@ describe("PorkiPi PGX / Muse extension helpers", () => {
 				},
 			}),
 		).toContain("[BG COMPACT]");
+	});
+
+	it("splits DFlash speculative acceptance by think vs visible span, detects cross-turn redundancy, and serializes PREWARM correlation", () => {
+		const rawTimings = parseProviderTimings({
+			prompt_n: 120,
+			prompt_reused_n: 64_000,
+			predicted_n: 500,
+			reasoning_n: 300,
+			predicted_ms: 12_500,
+			predicted_per_second: 40.0,
+			dflash_rounds: 120,
+			dflash_drafted: 960,
+			dflash_accepted: 380,
+			dflash_think_rounds: 90,
+			dflash_think_drafted: 720,
+			dflash_think_accepted: 180,
+			think_decode_ms: 9_000,
+			dflash_vis_rounds: 30,
+			dflash_vis_drafted: 240,
+			dflash_vis_accepted: 200,
+			vis_decode_ms: 3_500,
+		});
+		expect(rawTimings?.dflashThinkRounds).toBe(90);
+		expect(rawTimings?.dflashVisRounds).toBe(30);
+		expect(rawTimings?.thinkDecodeMs).toBe(9_000);
+		expect(rawTimings?.visDecodeMs).toBe(3_500);
+
+		const thinkSpan = computeSpanDflashMetrics(
+			rawTimings?.dflashThinkRounds,
+			rawTimings?.dflashThinkDrafted,
+			rawTimings?.dflashThinkAccepted,
+		);
+		const visSpan = computeSpanDflashMetrics(
+			rawTimings?.dflashVisRounds,
+			rawTimings?.dflashVisDrafted,
+			rawTimings?.dflashVisAccepted,
+		);
+		expect(thinkSpan.tokPerRound).toBeCloseTo(3.0, 2);
+		expect(visSpan.tokPerRound).toBeCloseTo(7.667, 2);
+		expect(thinkSpan.alpha).toBeDefined();
+		expect(visSpan.alpha).toBeDefined();
+		expect(visSpan.alpha!).toBeGreaterThan(thinkSpan.alpha! * 1.4);
+
+		const turnMetrics = {
+			modelId: "pgx/muse-glimmer-1.5",
+			promptNew: 120,
+			promptReused: 64_000,
+			predictedTokens: 500,
+			reasoningTokens: 300,
+			answerTokens: 200,
+			decodeTokPerSec: 40.0,
+			kvHitRate: 99.8,
+			ttftMs: 610,
+			dflashRounds: 120,
+			dflashDrafted: 960,
+			dflashAccepted: 380,
+			dflashTokPerRound: (380 + 120) / 120,
+			dflashAlpha: solveSpeculativeAlpha((380 + 120) / 120, 8),
+			dflashThinkTokPerRound: thinkSpan.tokPerRound,
+			dflashThinkAlpha: thinkSpan.alpha,
+			thinkDecodeTokPerSec: 300 / 9.0,
+			dflashVisTokPerRound: visSpan.tokPerRound,
+			dflashVisAlpha: visSpan.alpha,
+			visDecodeTokPerSec: 200 / 3.5,
+			thinkRedundancyPct: 42,
+			prewarmSource: "post_compact" as const,
+			prewarmOutcome: "parked" as const,
+			prewarmVerified: true,
+		};
+
+		const compact = toCompactTurnTelemetry(turnMetrics);
+		expect(compact.df_th).toBe(3.0);
+		expect(compact.df_vis).toBe(7.67);
+		expect(compact.a_th).toBeCloseTo(thinkSpan.alpha!, 3);
+		expect(compact.a_vis).toBeCloseTo(visSpan.alpha!, 3);
+		expect(compact.tps_th).toBeCloseTo(33.33, 2);
+		expect(compact.tps_vis).toBeCloseTo(57.14, 2);
+		expect(compact.th_dup).toBe(42);
+		expect(compact.pw_src).toBe("post_compact");
+		expect(compact.pw_ok).toBe("parked");
+
+		const summaryLine = formatTurnSummaryLine(turnMetrics);
+		expect(summaryLine).toContain("th 3.0x / vis 7.7x");
+		expect(summaryLine).toContain("pw=post_compact:parked");
+
+		const mathTab = buildExplainTabContent("math", turnMetrics);
+		expect(mathTab.lines.join("\n")).toContain("Span split: think 3.00x");
+
+		// Cross-turn redundancy: brief recap stays quiet; stuck verbatim re-derivation flags warn-only redundantLoop
+		const priorScratchpad = [
+			"First we inspected packages/coding-agent/src/core/agent-session.ts around line 3590 to trace how staged compaction checkpoints resolve.",
+			"Next we verified that wasStagedPrewarmedHeadId must equal currentHeadId before marking prewarmedAtSwap true during an instant cutover.",
+			"Finally we checked how post_compact prewarmLivePrefix schedules a 650ms idle maxTokens 1 request when no queued messages remain.",
+			"Therefore the root cause of the unparked swap is head advancement between post-stage pre-warm completion and auto-compaction trigger.",
+		].join(" ");
+		const benignFollowUp = [
+			"Now that we edited agent-session.ts, let us check packages/coding-agent/test/compaction-serialization.test.ts to add coverage.",
+			"We want to verify both the timer priority guard when post_stage is armed and the prewarmHeadMismatch boolean when a delta message arrives.",
+			"After running vitest on compaction-serialization, we will run Biome and TypeScript typechecking across the workspace.",
+		].join(" ");
+		const benignRes = detectCrossTurnReasoningRedundancy(benignFollowUp, priorScratchpad);
+		expect(benignRes.redundantLoop).toBe(false);
+		expect(benignRes.overlapPct).toBeLessThan(25);
+
+		const stuckRederivation = `${priorScratchpad} Let us check one small extra note at the end.`;
+		const stuckRes = detectCrossTurnReasoningRedundancy(stuckRederivation, priorScratchpad);
+		expect(stuckRes.redundantLoop).toBe(true);
+		expect(stuckRes.overlapPct).toBeGreaterThanOrEqual(70);
 	});
 });

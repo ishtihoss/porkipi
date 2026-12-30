@@ -382,8 +382,10 @@ export class ExtensionRunner {
 	private hasPendingMessagesFn: () => boolean = () => false;
 	private getContextUsageFn: () => ContextUsage | undefined = () => undefined;
 	private compactFn: (options?: CompactOptions) => void = () => {};
-	private stageBackgroundCompactionFn: (options?: { allowDuringToolExecution?: boolean }) => Promise<boolean> =
-		async () => false;
+	private stageBackgroundCompactionFn: (options?: {
+		allowDuringToolExecution?: boolean;
+		skipPrewarm?: boolean;
+	}) => Promise<boolean> = async () => false;
 	private abortBackgroundCompactionFn: (reason?: import("./types.ts").BackgroundStageAbortReason) => void = () => {};
 	private prewarmLivePrefixFn: (options?: import("./types.ts").LivePrewarmOptions) => Promise<boolean> = async () =>
 		false;

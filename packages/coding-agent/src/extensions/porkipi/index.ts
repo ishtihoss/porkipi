@@ -50,11 +50,14 @@ import {
 	computeKvMemoryStats,
 	computeRetrievalSyncDelta,
 	computeRooflineStats,
+	computeSpanDflashMetrics,
 	computeTokenEntropyFromTopLogprobs,
 	computeToolDowntimeStagePercent,
+	computeToolPrewarmStagePercent,
 	DEFAULT_PORKIPI_CONFIG,
 	type DescendantProcessInfo,
 	type DetectedModelProfile,
+	detectCrossTurnReasoningRedundancy,
 	detectModelProfile,
 	detectReasoningLoop,
 	EXPLAIN_TABS,
@@ -94,7 +97,6 @@ import {
 	shouldTriggerAutoCompact,
 	shouldTriggerBackgroundStage,
 	shouldTrimTool,
-	solveSpeculativeAlpha,
 	stripAnsiSequences,
 	stripAppendedSystemInstructions,
 	type TopLogprobEntry,
@@ -121,6 +123,7 @@ interface TelemetryState {
 	requestStartedAt: number;
 	firstTokenAt: number | undefined;
 	thinkingStartedAt: number | undefined;
+	visibleStartedAt: number | undefined;
 	lastDeltaAt: number;
 	streamedChars: number;
 	thinkingChars: number;
@@ -338,9 +341,25 @@ export default function porkipiExtension(pi: ExtensionAPI) {
 	let bgStageIdlePollTimer: ReturnType<typeof setInterval> | undefined;
 	let lastManagedWorkingMessage: string | undefined;
 	let stageInFlightLogged = false;
+	let activeToolStagePromise: Promise<boolean> | undefined;
+	let activeToolStageStartedAt = 0;
+	const TOOL_EXIT_STAGE_GRACE_MS = 8_000;
+	const TOOL_EXIT_STAGE_MIN_ELAPSED_MS = 1_500;
 	let lastLoggedPrewarmSeq = 0;
 	let lastLoggedStageAbortSeq = 0;
 	let midTaskAutoCompactResuming = false;
+	let pendingPrewarmCorrelation:
+		| {
+				source: "post_stage" | "post_compact" | "session_resume";
+				outcome: "parked" | "aborted" | "error";
+				tokens?: number;
+		  }
+		| undefined;
+	let retryUnparkedPrewarmSource: "post_compact" | "session_resume" | undefined;
+	let retriedAbortedPrewarmCount = 0;
+	let liveSessionPrefixVerified = false;
+	let fullTurnThinkingText = "";
+	let previousTurnThinkingText = "";
 
 	const flushStageAbortTelemetry = (ctx?: ExtensionContext, contextLabel?: string): void => {
 		const st = (ctx ?? activeCtx)?.getStagedCompactionStatus?.();
@@ -367,10 +386,23 @@ export default function porkipiExtension(pi: ExtensionAPI) {
 		}
 		lastLoggedPrewarmSeq = seq;
 		const src = st.lastPrewarmSource;
+		if (src !== "post_stage") {
+			pendingPrewarmCorrelation = {
+				source: src,
+				outcome: st.lastPrewarmOutcome,
+				tokens: st.lastPrewarmTokens,
+			};
+			if (st.lastPrewarmOutcome === "parked" || st.lastPrewarmOutcome === "error") {
+				retryUnparkedPrewarmSource = undefined;
+			}
+		}
 		const tokStr = st.lastPrewarmTokens ? `~${formatCompactCount(st.lastPrewarmTokens)} tok` : "prefix";
 		const durStr =
 			st.lastPrewarmDurationMs !== undefined ? ` in ${formatDurationCompact(st.lastPrewarmDurationMs)}` : "";
 		if (st.lastPrewarmOutcome === "parked") {
+			if (src !== "post_stage") {
+				liveSessionPrefixVerified = true;
+			}
 			recordWorklog("COMPACT", `[PREWARM] Parked ${tokStr} (${src})${durStr} - NVFP4 KV branch ready`);
 		} else {
 			recordWorklog(
@@ -444,9 +476,16 @@ export default function porkipiExtension(pi: ExtensionAPI) {
 			clearTimeout(bgStageDebounceTimer);
 			bgStageDebounceTimer = undefined;
 		}
+		activeToolStagePromise = undefined;
+		activeToolStageStartedAt = 0;
 		stopIdleBgRenderPoll();
 		ctx?.abortBackgroundCompaction?.(reason);
 		flushPrewarmTelemetry(ctx);
+		if (reason === "config_change" || reason === "tree_navigate" || reason === "shutdown") {
+			pendingPrewarmCorrelation = undefined;
+			retryUnparkedPrewarmSource = undefined;
+			liveSessionPrefixVerified = false;
+		}
 		syncBgStageWorkingMessage(ctx, true);
 	};
 	let pendingMidTaskAutoCompact = false;
@@ -524,6 +563,7 @@ export default function porkipiExtension(pi: ExtensionAPI) {
 		requestStartedAt: 0,
 		firstTokenAt: undefined,
 		thinkingStartedAt: undefined,
+		visibleStartedAt: undefined,
 		lastDeltaAt: 0,
 		streamedChars: 0,
 		thinkingChars: 0,
@@ -1155,7 +1195,11 @@ export default function porkipiExtension(pi: ExtensionAPI) {
 						}
 						const stillLive = activeTools.get(callId);
 						if (stillLive && newest) {
+							const prevMtime = stillLive.recentTouchedFile?.mtimeMs ?? 0;
 							stillLive.recentTouchedFile = newest;
+							if (newest.mtimeMs > prevMtime && activeCtx) {
+								scheduleWorkspaceRetrievalSync(activeCtx, { full: false, delayMs: 1200 });
+							}
 						}
 					} catch {
 						// Ignore inaccessible dirs
@@ -1900,6 +1944,12 @@ export default function porkipiExtension(pi: ExtensionAPI) {
 		lastLoggedPrewarmSeq = ctx.getStagedCompactionStatus?.().lastPrewarmSeq ?? lastLoggedPrewarmSeq;
 		lastLoggedStageAbortSeq = ctx.getStagedCompactionStatus?.().lastStageAbortSeq ?? lastLoggedStageAbortSeq;
 		stageInFlightLogged = false;
+		pendingPrewarmCorrelation = undefined;
+		retryUnparkedPrewarmSource = undefined;
+		retriedAbortedPrewarmCount = 0;
+		liveSessionPrefixVerified = false;
+		fullTurnThinkingText = "";
+		previousTurnThinkingText = "";
 		telemetry.restoreThinkingLevel = undefined;
 		telemetry.overrideThinkingLevel = undefined;
 		sawCompletedAssistantTurn = false;
@@ -1955,6 +2005,7 @@ export default function porkipiExtension(pi: ExtensionAPI) {
 			ctx.sessionManager.getBranch().length >= 2 &&
 			(!ctx.model?.cost || (ctx.model.cost.input === 0 && ctx.model.cost.output === 0))
 		) {
+			retryUnparkedPrewarmSource = "session_resume";
 			startIdleBgRenderPoll(ctx);
 			void Promise.resolve(ctx.prewarmLivePrefix({ delayMs: 500, source: "session_resume" }))
 				.catch(() => false)
@@ -1975,17 +2026,24 @@ export default function porkipiExtension(pi: ExtensionAPI) {
 		};
 	});
 
-	pi.on("context", (event) => {
+	pi.on("context_with_system", (event, ctx) => {
 		if (!systemPromptOverride) return undefined;
 		const current = getCurrentSystemMessage(event.messages);
 		if (!current) return undefined;
-		const liveIdleBase =
-			activeCtx?.isIdle?.() && typeof activeCtx.getSystemPrompt === "function"
-				? stripAppendedSystemInstructions(activeCtx.getSystemPrompt() ?? "")
-				: undefined;
-		const baseText = liveIdleBase || baseSystemPromptSnapshot || getSystemMessageText(current);
+		const liveIdleBase = ctx.isIdle() ? stripAppendedSystemInstructions(ctx.getSystemPrompt() ?? "") : undefined;
+		const baseText =
+			baseSystemPromptSnapshot || liveIdleBase || stripAppendedSystemInstructions(getSystemMessageText(current));
 		const forced = applySystemPromptOverride(baseText, systemPromptOverride);
-		if (getSystemMessageText(current) === forced && event.messages[0]?.role === "system") {
+		let systemCount = 0;
+		for (const m of event.messages) {
+			if (m.role === "system") systemCount += 1;
+		}
+		if (
+			systemCount === 1 &&
+			event.messages[0]?.role === "system" &&
+			current.sections === undefined &&
+			getSystemMessageText(current) === forced
+		) {
 			return undefined;
 		}
 		const head: SystemMessage = {
@@ -2002,6 +2060,11 @@ export default function porkipiExtension(pi: ExtensionAPI) {
 	pi.on("model_select", (_event, ctx) => {
 		activeCtx = ctx;
 		cancelBgStageTimer(ctx, "config_change");
+		pendingPrewarmCorrelation = undefined;
+		retryUnparkedPrewarmSource = undefined;
+		retriedAbortedPrewarmCount = 0;
+		liveSessionPrefixVerified = false;
+		previousTurnThinkingText = "";
 		telemetry.pendingTimings = undefined;
 		telemetry.lastTtftMs = undefined;
 		telemetry.lastDecodeTokPerSec = undefined;
@@ -2036,6 +2099,11 @@ export default function porkipiExtension(pi: ExtensionAPI) {
 
 	pi.on("session_tree", (_event, ctx) => {
 		cancelBgStageTimer(ctx, "tree_navigate");
+		pendingPrewarmCorrelation = undefined;
+		retryUnparkedPrewarmSource = undefined;
+		retriedAbortedPrewarmCount = 0;
+		liveSessionPrefixVerified = false;
+		previousTurnThinkingText = "";
 		cachedTotals = undefined;
 		requestRenderRef?.();
 	});
@@ -2124,9 +2192,14 @@ export default function porkipiExtension(pi: ExtensionAPI) {
 		const reason = compactTriggerSource === "auto" ? "auto" : event.reason;
 		const tokensBefore = event.compactionEntry.tokensBefore;
 		clearCompactionWidget(ctx);
+		flushPrewarmTelemetry(ctx);
 		autoCompactInFlight = false;
 		compactTriggerSource = undefined;
 		cachedTotals = undefined;
+		previousTurnThinkingText = "";
+		retriedAbortedPrewarmCount = 0;
+		liveSessionPrefixVerified = Boolean(event.prewarmedAtSwap);
+		pendingPrewarmCorrelation = event.prewarmedAtSwap ? { source: "post_stage", outcome: "parked" } : undefined;
 
 		// Estimate post-compaction token size immediately (summary + kept entries from firstKeptEntryId onward)
 		let tokensAfter = estimateTextTokens(event.compactionEntry.summary);
@@ -2154,6 +2227,7 @@ export default function porkipiExtension(pi: ExtensionAPI) {
 			tokensBefore > 0 ? Math.max(0, Math.round(((tokensBefore - tokensAfter) / tokensBefore) * 100)) : 0;
 		const durStr = durationMs !== undefined ? ` in ${formatDurationCompact(durationMs)}` : "";
 		const stageNote = event.stageResolution ? `, stage=${event.stageResolution}` : "";
+		const mismatchNote = event.prewarmHeadMismatch ? ", pw_head_mismatch" : "";
 		const willPrewarmIdle =
 			!event.prewarmedAtSwap &&
 			!event.willRetry &&
@@ -2167,8 +2241,9 @@ export default function porkipiExtension(pi: ExtensionAPI) {
 				: "next turn re-prefills compact prefix, then KV hits resume";
 		recordWorklog(
 			"COMPACT",
-			`[COMPACT] Condensed ${formatCompactCount(tokensBefore)} -> ~${formatCompactCount(tokensAfter)} tok (-${pctSaved}%${durStr}${stageNote}) - ${kvTailNote}`,
+			`[COMPACT] Condensed ${formatCompactCount(tokensBefore)} -> ~${formatCompactCount(tokensAfter)} tok (-${pctSaved}%${durStr}${stageNote}${mismatchNote}) - ${kvTailNote}`,
 		);
+		retryUnparkedPrewarmSource = willPrewarmIdle ? "post_compact" : undefined;
 		if (willPrewarmIdle) {
 			startIdleBgRenderPoll(ctx);
 		}
@@ -2227,11 +2302,13 @@ export default function porkipiExtension(pi: ExtensionAPI) {
 		telemetry.requestStartedAt = Date.now();
 		telemetry.firstTokenAt = undefined;
 		telemetry.thinkingStartedAt = undefined;
+		telemetry.visibleStartedAt = undefined;
 		telemetry.lastDeltaAt = 0;
 		telemetry.streamedChars = 0;
 		telemetry.thinkingChars = 0;
 		telemetry.visibleChars = 0;
 		telemetry.thinkingBuffer = "";
+		fullTurnThinkingText = "";
 		telemetry.lpEntropySum = 0;
 		telemetry.lpTop1Sum = 0;
 		telemetry.lpCount = 0;
@@ -2320,6 +2397,9 @@ export default function porkipiExtension(pi: ExtensionAPI) {
 				telemetry.thinkingChars += ev.delta.length;
 				telemetry.streamedChars += ev.delta.length;
 				telemetry.thinkingBuffer = (telemetry.thinkingBuffer + ev.delta).slice(-4000);
+				if (fullTurnThinkingText.length < 8000) {
+					fullTurnThinkingText = (fullTurnThinkingText + ev.delta).slice(0, 8000);
+				}
 				if (config.ticker) {
 					updateThinkingWidget(ctx);
 				}
@@ -2346,6 +2426,19 @@ export default function porkipiExtension(pi: ExtensionAPI) {
 								"warning",
 							);
 						}
+					} else if (previousTurnThinkingText.length >= 240 && telemetry.thinkingChars >= 480) {
+						const cross = detectCrossTurnReasoningRedundancy(telemetry.thinkingBuffer, previousTurnThinkingText);
+						if (cross.redundantLoop) {
+							telemetry.loopAlert = `Cross-turn reasoning redundancy (${cross.reason})`;
+							renderAlertWidget(ctx, telemetry.loopAlert, false);
+							recordWorklog("ALERT", telemetry.loopAlert, { dedupeKey: "cross-loop" });
+							if (ctx.hasUI) {
+								ctx.ui.notify(
+									`PorkiPi watchdog noticed cross-turn reasoning redundancy (${cross.reason}). Turn kept running to preserve quality.`,
+									"warning",
+								);
+							}
+						}
 					}
 				}
 			}
@@ -2359,6 +2452,9 @@ export default function porkipiExtension(pi: ExtensionAPI) {
 			if (telemetry.firstTokenAt === undefined) {
 				telemetry.firstTokenAt = now;
 				telemetry.lastTtftMs = now - telemetry.requestStartedAt;
+			}
+			if (telemetry.visibleStartedAt === undefined) {
+				telemetry.visibleStartedAt = now;
 			}
 			if (telemetry.phase === "thinking") {
 				clearThinkingWidget(ctx);
@@ -2393,8 +2489,13 @@ export default function porkipiExtension(pi: ExtensionAPI) {
 	pi.on("message_end", (event, ctx) => {
 		activeCtx = ctx;
 		if (event.message.role !== "assistant") return;
-		if (event.message.stopReason !== "aborted" && event.message.stopReason !== "error") {
+		flushPrewarmTelemetry(ctx);
+		const turnSucceeded = event.message.stopReason !== "aborted" && event.message.stopReason !== "error";
+		if (turnSucceeded) {
 			sawCompletedAssistantTurn = true;
+			retriedAbortedPrewarmCount = 0;
+			retryUnparkedPrewarmSource = undefined;
+			liveSessionPrefixVerified = true;
 		}
 		const usage = event.message.usage;
 		const timings = telemetry.pendingTimings;
@@ -2468,18 +2569,67 @@ export default function porkipiExtension(pi: ExtensionAPI) {
 		const dflashRounds = timings?.dflashRounds;
 		const dflashDrafted = timings?.dflashDrafted;
 		const dflashAccepted = timings?.dflashAccepted;
-		const dflashTokPerRound =
-			dflashRounds !== undefined && dflashRounds > 0
-				? ((dflashAccepted ?? 0) + dflashRounds) / dflashRounds
-				: undefined;
-		const meanDraftDepth =
-			dflashRounds !== undefined && dflashRounds > 0 && dflashDrafted !== undefined && dflashDrafted > 0
-				? dflashDrafted / dflashRounds
-				: undefined;
-		const dflashAlpha =
-			dflashTokPerRound !== undefined && meanDraftDepth !== undefined
-				? solveSpeculativeAlpha(dflashTokPerRound, meanDraftDepth)
-				: undefined;
+		const overallSpan = computeSpanDflashMetrics(dflashRounds, dflashDrafted, dflashAccepted);
+		const dflashTokPerRound = overallSpan.tokPerRound;
+		const dflashAlpha = overallSpan.alpha;
+		const thinkSpan = computeSpanDflashMetrics(
+			timings?.dflashThinkRounds,
+			timings?.dflashThinkDrafted,
+			timings?.dflashThinkAccepted,
+		);
+		const visSpan = computeSpanDflashMetrics(
+			timings?.dflashVisRounds,
+			timings?.dflashVisDrafted,
+			timings?.dflashVisAccepted,
+		);
+
+		let thinkDecodeTokPerSec: number | undefined;
+		if (estReasoning > 0) {
+			if (timings?.thinkDecodeMs && timings.thinkDecodeMs > 0) {
+				thinkDecodeTokPerSec = estReasoning / (timings.thinkDecodeMs / 1000);
+			} else if (!timings?.predictedMs && telemetry.thinkingStartedAt !== undefined) {
+				const clientThinkMs = (telemetry.visibleStartedAt ?? now) - telemetry.thinkingStartedAt;
+				if (clientThinkMs >= 250) {
+					thinkDecodeTokPerSec = estReasoning / (clientThinkMs / 1000);
+				}
+			}
+		}
+
+		let visDecodeTokPerSec: number | undefined;
+		if (answerTokens > 0) {
+			if (timings?.visDecodeMs && timings.visDecodeMs > 0) {
+				visDecodeTokPerSec = answerTokens / (timings.visDecodeMs / 1000);
+			} else if (!timings?.predictedMs && telemetry.visibleStartedAt !== undefined) {
+				const clientVisMs = now - telemetry.visibleStartedAt;
+				if (clientVisMs >= 250) {
+					visDecodeTokPerSec = answerTokens / (clientVisMs / 1000);
+				}
+			}
+		}
+
+		const crossTurn = turnSucceeded
+			? detectCrossTurnReasoningRedundancy(fullTurnThinkingText, previousTurnThinkingText)
+			: { overlapPct: 0, redundantLoop: false };
+		const thinkRedundancyPct = crossTurn.overlapPct >= 15 ? crossTurn.overlapPct : undefined;
+		if (turnSucceeded) {
+			previousTurnThinkingText = fullTurnThinkingText.length >= 80 ? fullTurnThinkingText : "";
+		}
+
+		const prewarmCorr = pendingPrewarmCorrelation;
+		pendingPrewarmCorrelation = undefined;
+		if (kvHitRate !== undefined && kvHitRate >= 85) {
+			liveSessionPrefixVerified = true;
+		}
+		if (
+			!turnSucceeded &&
+			!liveSessionPrefixVerified &&
+			prewarmCorr?.outcome === "aborted" &&
+			(prewarmCorr.source === "session_resume" || prewarmCorr.source === "post_compact")
+		) {
+			retryUnparkedPrewarmSource = prewarmCorr.source;
+		}
+		const prewarmVerified =
+			prewarmCorr?.outcome === "parked" && kvHitRate !== undefined ? kvHitRate >= 90 : undefined;
 
 		// Only compute BPE chars/tok against REAL provider token counts (avoid circular chars/4 tautology)
 		const hasExactReasoningTokens = timings?.reasoningN !== undefined || usageReasoning > 0;
@@ -2548,6 +2698,14 @@ export default function porkipiExtension(pi: ExtensionAPI) {
 				dflashRounds,
 				dflashDrafted,
 				dflashAccepted,
+				dflashThinkRounds: timings?.dflashThinkRounds,
+				dflashThinkDrafted: timings?.dflashThinkDrafted,
+				dflashThinkAccepted: timings?.dflashThinkAccepted,
+				thinkDecodeMs: timings?.thinkDecodeMs,
+				dflashVisRounds: timings?.dflashVisRounds,
+				dflashVisDrafted: timings?.dflashVisDrafted,
+				dflashVisAccepted: timings?.dflashVisAccepted,
+				visDecodeMs: timings?.visDecodeMs,
 				lookupRounds: timings?.lookupRounds,
 				lookupAccepted: timings?.lookupAccepted,
 				plainSteps: timings?.plainSteps,
@@ -2557,6 +2715,16 @@ export default function porkipiExtension(pi: ExtensionAPI) {
 				kvCacheFormat: timings?.kvCacheFormat,
 				dflashTokPerRound,
 				dflashAlpha,
+				dflashThinkTokPerRound: thinkSpan.tokPerRound,
+				dflashThinkAlpha: thinkSpan.alpha,
+				thinkDecodeTokPerSec,
+				dflashVisTokPerRound: visSpan.tokPerRound,
+				dflashVisAlpha: visSpan.alpha,
+				visDecodeTokPerSec,
+				thinkRedundancyPct,
+				prewarmSource: prewarmCorr?.source,
+				prewarmOutcome: prewarmCorr?.outcome,
+				prewarmVerified,
 				estPrefillSavedMs,
 				thinkingChars: telemetry.thinkingChars,
 				visibleChars: telemetry.visibleChars,
@@ -2627,18 +2795,20 @@ export default function porkipiExtension(pi: ExtensionAPI) {
 
 		recordWorklog(
 			"TOOL",
-			`[TOOL: ${event.toolName}] GPU paused while your Mac executes ${event.toolName}${commandSummary ? ` (${commandSummary.slice(0, 64)})` : ""}; output returns to Prefill next`,
+			`[TOOL: ${event.toolName}] Live KV cached in VRAM while host executes ${event.toolName}${commandSummary ? ` (${commandSummary.slice(0, 64)})` : ""}; output returns to Prefill next`,
 		);
 		clearThinkingWidget(ctx);
 		clearAlertWidget(ctx);
 		mountToolWidget(ctx);
 		if (event.toolName === "bash") {
 			startToolProbeTimer();
+			scheduleWorkspaceRetrievalSync(ctx, { full: false, delayMs: 4500 });
 		}
 		// Opportunistically pre-stage, roll forward, & pre-warm 70% compaction on idle PGX cycles
-		// while local tools (e.g. 2-12 minute bash runs) execute on Mac during multi-turn loops.
-		// Starts at 45% (with 6s debounce for early band, 1.2s once >= 55%) and rolls forward automatically
-		// whenever delta exceeds 65% of the instant-swap cap so 70% is always a 0ms swap.
+		// while local tools (e.g. multi-minute bash runs) execute on Mac during multi-turn loops.
+		// Starts rolling text checkpoints at 20% (>= 36k tok, 6s debounce), enables post-stage NVFP4
+		// RAM-branch pre-warming at >= 45%, uses a faster 1.2s debounce at >= 55%, and rolls forward
+		// automatically whenever delta exceeds 65% of the instant-swap cap so 70% is a 0ms swap.
 		if (
 			config.autoCompactPercent > 0 &&
 			ctx.stageBackgroundCompaction &&
@@ -2672,6 +2842,7 @@ export default function porkipiExtension(pi: ExtensionAPI) {
 				}
 				const idleStagePct = computeBackgroundStagePercent(config.autoCompactPercent);
 				const toolStagePct = computeToolDowntimeStagePercent(config.autoCompactPercent);
+				const prewarmStagePct = computeToolPrewarmStagePercent(config.autoCompactPercent);
 				const pctNow = usage?.percent ?? (ctxWindow > 0 ? ((usage?.tokens ?? 0) / ctxWindow) * 100 : 0);
 				const debounceMs = pctNow >= idleStagePct ? 1200 : 6000;
 				bgStageDebounceTimer = setTimeout(() => {
@@ -2688,7 +2859,14 @@ export default function porkipiExtension(pi: ExtensionAPI) {
 					const t0 = Date.now();
 					const activeToolLabel = telemetry.activeToolName ?? pickPrimaryActiveTool()?.toolName ?? event.toolName;
 					const wasAlreadyInFlight = Boolean(ctx.getStagedCompactionStatus?.().inFlight);
-					const stagePromise = ctx.stageBackgroundCompaction?.({ allowDuringToolExecution: true });
+					const skipPrewarm = pctNow < prewarmStagePct;
+					const stagePromise = ctx.stageBackgroundCompaction?.(
+						skipPrewarm
+							? { allowDuringToolExecution: true, skipPrewarm: true }
+							: { allowDuringToolExecution: true },
+					);
+					activeToolStageStartedAt = t0;
+					activeToolStagePromise = stagePromise;
 					const nowInFlight = Boolean(ctx.getStagedCompactionStatus?.().inFlight);
 					if (nowInFlight && !wasAlreadyInFlight && !stageInFlightLogged) {
 						stageInFlightLogged = true;
@@ -2715,6 +2893,10 @@ export default function porkipiExtension(pi: ExtensionAPI) {
 						})
 						.catch(() => {})
 						.finally(() => {
+							if (activeToolStagePromise === stagePromise) {
+								activeToolStagePromise = undefined;
+								activeToolStageStartedAt = 0;
+							}
 							if (!ctx.getStagedCompactionStatus?.().inFlight) {
 								stageInFlightLogged = false;
 							}
@@ -2758,7 +2940,7 @@ export default function porkipiExtension(pi: ExtensionAPI) {
 		requestRenderRef?.();
 	});
 
-	pi.on("tool_execution_end", (event, ctx) => {
+	pi.on("tool_execution_end", async (event, ctx) => {
 		activeCtx = ctx;
 		const finished = activeTools.get(event.toolCallId);
 		const startedAt = finished?.startedAt ?? telemetry.toolStartedAt;
@@ -2766,7 +2948,7 @@ export default function porkipiExtension(pi: ExtensionAPI) {
 		const toolLabel = event.toolName ?? finished?.toolName ?? telemetry.activeToolName ?? "tool";
 		recordWorklog(
 			"TOOL",
-			`[TOOL: ${toolLabel}] Finished${elapsed ? ` in ${elapsed}` : ""} — feeding result back into Prefill`,
+			`[TOOL: ${toolLabel}] Finished${elapsed ? ` in ${elapsed}` : ""} - feeding result back into Prefill`,
 		);
 		activeTools.delete(event.toolCallId);
 		const remaining = pickPrimaryActiveTool();
@@ -2778,6 +2960,36 @@ export default function porkipiExtension(pi: ExtensionAPI) {
 			telemetry.activeToolName = undefined;
 			telemetry.toolStartedAt = undefined;
 			clearToolWidget(ctx);
+			// If context is already near the auto-compaction threshold (within 8%, e.g. >= 62% at 70%)
+			// and a KV-forked stage has already passed initial prefill (>= 1.5s elapsed) and is streaming
+			// its short summary on the GPU, allow a bounded grace window so it banks the 0ms checkpoint
+			// instead of killing it 2-4s early and forcing a foreground compaction one turn later.
+			const inFlightPromise = activeToolStagePromise;
+			const stageStatus = ctx.getStagedCompactionStatus?.();
+			const usage = ctx.getContextUsage();
+			const ctxWindow = usage?.contextWindow ?? ctx.model?.contextWindow ?? 0;
+			const pctNow = usage?.percent ?? (ctxWindow > 0 ? ((usage?.tokens ?? 0) / ctxWindow) * 100 : 0);
+			const nearAutoCompact = config.autoCompactPercent > 0 && pctNow >= Math.max(15, config.autoCompactPercent - 8);
+			const stageElapsedMs = activeToolStageStartedAt > 0 ? Date.now() - activeToolStageStartedAt : 0;
+			if (
+				inFlightPromise &&
+				stageStatus?.inFlight &&
+				nearAutoCompact &&
+				stageElapsedMs >= TOOL_EXIT_STAGE_MIN_ELAPSED_MS &&
+				!autoCompactInFlight &&
+				!ctx.hasPendingMessages()
+			) {
+				let graceTimer: ReturnType<typeof setTimeout> | undefined;
+				const graceTimeout = new Promise<false>((resolve) => {
+					graceTimer = setTimeout(() => resolve(false), TOOL_EXIT_STAGE_GRACE_MS);
+					if (typeof graceTimer.unref === "function") graceTimer.unref();
+				});
+				try {
+					await Promise.race([inFlightPromise.catch(() => false), graceTimeout]);
+				} finally {
+					if (graceTimer) clearTimeout(graceTimer);
+				}
+			}
 			// Release any still-running tool-downtime background stage/prewarm right as the last tool
 			// finishes so PGX's worker is already free before the next turn's HTTP request arrives.
 			cancelBgStageTimer(ctx, "tool_exit");
@@ -2787,7 +2999,7 @@ export default function porkipiExtension(pi: ExtensionAPI) {
 
 	// Smart tool-result context hygiene (protects PGX prefill & 30B Muse when compaction is off)
 	pi.on("tool_result", (event, ctx) => {
-		if ((event.toolName === "edit" || event.toolName === "write") && !event.isError) {
+		if ((event.toolName === "edit" || event.toolName === "write" || event.toolName === "bash") && !event.isError) {
 			scheduleWorkspaceRetrievalSync(ctx, { full: false, delayMs: 1200 });
 		}
 		if (config.trimChars <= 0) return undefined;
@@ -2864,6 +3076,7 @@ export default function porkipiExtension(pi: ExtensionAPI) {
 
 	pi.on("agent_settled", (_event, ctx) => {
 		activeCtx = ctx;
+		flushPrewarmTelemetry(ctx);
 		resetTurnTelemetry(ctx);
 		if (telemetry.restoreThinkingLevel !== undefined) {
 			const toRestore = telemetry.restoreThinkingLevel;
@@ -2992,6 +3205,33 @@ export default function porkipiExtension(pi: ExtensionAPI) {
 					});
 			}, 450);
 			if (typeof bgStageDebounceTimer.unref === "function") bgStageDebounceTimer.unref();
+		} else if (!hadCompletedTurn && !autoCompactInFlight && ctx.prewarmLivePrefix) {
+			const retrySource =
+				retryUnparkedPrewarmSource ??
+				(pendingPrewarmCorrelation?.outcome === "aborted" &&
+				(pendingPrewarmCorrelation.source === "session_resume" ||
+					pendingPrewarmCorrelation.source === "post_compact")
+					? pendingPrewarmCorrelation.source
+					: undefined);
+			if (
+				retrySource &&
+				!liveSessionPrefixVerified &&
+				retriedAbortedPrewarmCount < 1 &&
+				ctx.isIdle() &&
+				!ctx.hasPendingMessages() &&
+				(!ctx.model?.cost || (ctx.model.cost.input === 0 && ctx.model.cost.output === 0))
+			) {
+				retriedAbortedPrewarmCount += 1;
+				retryUnparkedPrewarmSource = undefined;
+				pendingPrewarmCorrelation = undefined;
+				startIdleBgRenderPoll(ctx);
+				void Promise.resolve(ctx.prewarmLivePrefix({ delayMs: 650, source: retrySource }))
+					.catch(() => false)
+					.finally(() => {
+						flushPrewarmTelemetry(ctx);
+						requestRenderRef?.();
+					});
+			}
 		}
 	});
 

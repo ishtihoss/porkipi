@@ -28,8 +28,17 @@ export interface CompactTurnTelemetry {
 	th?: number;
 	tps?: number;
 	df?: number;
+	df_th?: number;
+	a_th?: number;
+	tps_th?: number;
+	df_vis?: number;
+	a_vis?: number;
+	tps_vis?: number;
+	th_dup?: number;
 	kv?: number;
 	ttft?: number;
+	pw_src?: "post_stage" | "post_compact" | "session_resume";
+	pw_ok?: "parked" | "aborted" | "error";
 }
 
 export interface PersistedWorklogRecord {
@@ -90,8 +99,27 @@ export function toCompactTurnTelemetry(m: TurnMetrics): CompactTurnTelemetry {
 	if (m.reasoningTokens > 0) out.th = Math.round(m.reasoningTokens);
 	if (m.decodeTokPerSec && m.decodeTokPerSec > 0) out.tps = Number(m.decodeTokPerSec.toFixed(2));
 	if (m.dflashTokPerRound && m.dflashTokPerRound > 0) out.df = Number(m.dflashTokPerRound.toFixed(2));
+	if (m.dflashThinkTokPerRound && m.dflashThinkTokPerRound > 0) {
+		out.df_th = Number(m.dflashThinkTokPerRound.toFixed(2));
+	}
+	if (m.dflashThinkAlpha !== undefined) out.a_th = Number(m.dflashThinkAlpha.toFixed(3));
+	if (m.thinkDecodeTokPerSec && m.thinkDecodeTokPerSec > 0) {
+		out.tps_th = Number(m.thinkDecodeTokPerSec.toFixed(2));
+	}
+	if (m.dflashVisTokPerRound && m.dflashVisTokPerRound > 0) {
+		out.df_vis = Number(m.dflashVisTokPerRound.toFixed(2));
+	}
+	if (m.dflashVisAlpha !== undefined) out.a_vis = Number(m.dflashVisAlpha.toFixed(3));
+	if (m.visDecodeTokPerSec && m.visDecodeTokPerSec > 0) {
+		out.tps_vis = Number(m.visDecodeTokPerSec.toFixed(2));
+	}
+	if (m.thinkRedundancyPct !== undefined && m.thinkRedundancyPct > 0) {
+		out.th_dup = Math.round(m.thinkRedundancyPct);
+	}
 	if (m.kvHitRate !== undefined) out.kv = Number(m.kvHitRate.toFixed(1));
 	if (m.ttftMs !== undefined) out.ttft = Math.round(m.ttftMs);
+	if (m.prewarmSource) out.pw_src = m.prewarmSource;
+	if (m.prewarmOutcome) out.pw_ok = m.prewarmOutcome;
 	return out;
 }
 

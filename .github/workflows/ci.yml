@@ -3,15 +3,22 @@ name: CI
 on:
   push:
     branches: [main]
+    paths-ignore:
+      - "**.md"
+      - "docs/**"
   pull_request:
     branches: [main]
+    paths-ignore:
+      - "**.md"
+      - "docs/**"
+  workflow_dispatch:
 
 permissions:
   contents: read
 
 concurrency:
   group: ci-${{ github.workflow }}-${{ github.ref }}
-  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+  cancel-in-progress: true
 
 jobs:
   typecheck-and-lint:
@@ -40,12 +47,8 @@ jobs:
         run: npx biome check packages/coding-agent/src/extensions/porkipi packages/coding-agent/test/porkipi.test.ts packages/coding-agent/test/porkipi-extension.test.ts
 
   build-and-test:
-    name: Build & Test (${{ matrix.os }})
-    runs-on: ${{ matrix.os }}
-    strategy:
-      fail-fast: false
-      matrix:
-        os: [ubuntu-latest, macos-latest]
+    name: Build & Test
+    runs-on: ubuntu-latest
     steps:
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -68,6 +71,7 @@ jobs:
           npx vitest run
           test/porkipi.test.ts
           test/porkipi-extension.test.ts
+          test/compaction-serialization.test.ts
           test/interactive-mode-compaction.test.ts
           test/compaction.test.ts
           test/compaction-thinking-model.test.ts

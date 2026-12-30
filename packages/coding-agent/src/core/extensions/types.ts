@@ -430,7 +430,10 @@ export interface ExtensionContext {
 	/** Trigger compaction without awaiting completion. */
 	compact(options?: CompactOptions): void;
 	/** Silently pre-stage older turns in the background while idle or during long local tool executions. */
-	stageBackgroundCompaction?(options?: { allowDuringToolExecution?: boolean }): Promise<boolean>;
+	stageBackgroundCompaction?(options?: {
+		allowDuringToolExecution?: boolean;
+		skipPrewarm?: boolean;
+	}): Promise<boolean>;
 	/** Immediately abort any in-flight background compaction staging or KV pre-warm without discarding completed stages. */
 	abortBackgroundCompaction?(reason?: BackgroundStageAbortReason): void;
 	/** Schedule an idle KV pre-warm of the live projected session prefix (e.g. on resumed session start or post-compaction). */
@@ -924,6 +927,8 @@ export interface SessionCompactEvent {
 	stageResolution?: CompactionStageResolutionKind;
 	/** True when an exact post-stage KV pre-warm was already parked in unified RAM at swap time. */
 	prewarmedAtSwap?: boolean;
+	/** True when a post-stage KV pre-warm completed earlier, but subsequent entries advanced the branch head before swap. */
+	prewarmHeadMismatch?: boolean;
 	/** True when AgentSession will schedule an idle post-compaction KV pre-warm after settlement. */
 	prewarmScheduled?: boolean;
 }
@@ -2363,7 +2368,10 @@ export interface ExtensionContextActions {
 	shutdown: () => void;
 	getContextUsage: () => ContextUsage | undefined;
 	compact: (options?: CompactOptions) => void;
-	stageBackgroundCompaction?: (options?: { allowDuringToolExecution?: boolean }) => Promise<boolean>;
+	stageBackgroundCompaction?: (options?: {
+		allowDuringToolExecution?: boolean;
+		skipPrewarm?: boolean;
+	}) => Promise<boolean>;
 	abortBackgroundCompaction?: (reason?: BackgroundStageAbortReason) => void;
 	prewarmLivePrefix?: (options?: LivePrewarmOptions) => Promise<boolean>;
 	getStagedCompactionStatus?: () => StagedCompactionStatus;

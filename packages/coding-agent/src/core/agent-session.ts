@@ -34,6 +34,7 @@ import {
 } from "@earendil-works/pi-agent-core";
 import {
 	contentText,
+	createAssistantMessageEventStream,
 	getCurrentSystemMessage,
 	getCurrentTools,
 	normalizeContext,
@@ -3223,7 +3224,11 @@ export class AgentSession {
 		if (!selectedModel || !isPgxPrefixForkModel(selectedModel)) {
 			return Promise.resolve(false);
 		}
-		if (this._bgPrewarmTimer && this._bgPrewarmTimerKind === "post_stage") {
+		if (
+			(this._bgPrewarmTimer && this._bgPrewarmTimerKind === "post_stage") ||
+			this._bgCompactionAbortController !== undefined ||
+			this._activePrewarmMeta?.source === "post_stage"
+		) {
 			return Promise.resolve(false);
 		}
 		const source = options?.source ?? "session_resume";
@@ -3442,8 +3447,12 @@ export class AgentSession {
 	 *
 	 * @returns `true` if a new or updated background checkpoint was staged, `false` if skipped or aborted.
 	 */
-	async stageBackgroundCompaction(options?: { allowDuringToolExecution?: boolean }): Promise<boolean> {
+	async stageBackgroundCompaction(options?: {
+		allowDuringToolExecution?: boolean;
+		skipPrewarm?: boolean;
+	}): Promise<boolean> {
 		const allowDuringToolExecution = options?.allowDuringToolExecution === true;
+		const skipPrewarm = options?.skipPrewarm === true;
 		if (
 			(!this.isIdle && !allowDuringToolExecution) ||
 			this.pendingMessageCount > 0 ||
@@ -3476,6 +3485,7 @@ export class AgentSession {
 				this._stagedPrewarmedHeadId !== undefined &&
 				this._stagedPrewarmedHeadId === currentHeadId;
 			if (
+				!skipPrewarm &&
 				this._stagedCompaction &&
 				!exactPrewarmed &&
 				!this._bgPrewarmAbortController &&
@@ -3557,12 +3567,14 @@ export class AgentSession {
 			this._stagedPrewarmedHeadId = undefined;
 			this._lastStageAbortReason = undefined;
 			this._lastStageDurationMs = Date.now() - startedAt;
-			this._schedulePostStagePrewarm(
-				candidate,
-				request.model,
-				allowDuringToolExecution ? 350 : 1500,
-				allowDuringToolExecution,
-			);
+			if (!skipPrewarm) {
+				this._schedulePostStagePrewarm(
+					candidate,
+					request.model,
+					allowDuringToolExecution ? 350 : 1500,
+					allowDuringToolExecution,
+				);
+			}
 			return true;
 		} catch {
 			// Background staging is purely opportunistic: aborts and transient errors stay completely silent to UI.
@@ -3593,6 +3605,7 @@ export class AgentSession {
 		let effectivePreparation = preparation;
 		let stageResolution: CompactionStageResolutionKind = "no_stage";
 		let prewarmedAtSwap = false;
+		let prewarmHeadMismatch = false;
 		if (hasCustomInstructions && this._stagedCompaction) {
 			stageResolution = "custom_instructions";
 		} else if (!hasCustomInstructions && this._stagedCompaction) {
@@ -3617,6 +3630,11 @@ export class AgentSession {
 					wasStagedPrewarmed &&
 					wasStagedPrewarmedHeadId !== undefined &&
 					wasStagedPrewarmedHeadId === currentHeadId;
+				prewarmHeadMismatch = Boolean(
+					wasStagedPrewarmed &&
+						wasStagedPrewarmedHeadId !== undefined &&
+						wasStagedPrewarmedHeadId !== currentHeadId,
+				);
 				if (this._extensionRunner.hasHandlers("session_compact_progress") && !signal.aborted) {
 					await this._extensionRunner
 						.emit({
@@ -3639,9 +3657,15 @@ export class AgentSession {
 					...stagedResolution.result,
 					stageResolution,
 					prewarmedAtSwap,
+					prewarmHeadMismatch,
 				};
 			} else {
 				stageResolution = "delta_plan";
+				prewarmHeadMismatch = Boolean(
+					wasStagedPrewarmed &&
+						wasStagedPrewarmedHeadId !== undefined &&
+						wasStagedPrewarmedHeadId !== currentHeadId,
+				);
 				effectivePreparation = stagedResolution.plan.preparation;
 			}
 		}
@@ -3714,35 +3738,40 @@ export class AgentSession {
 
 				const rawStream = await baseStreamFn(streamModel, streamContext, streamOptions);
 				if (rawStream && typeof (rawStream as AsyncIterable<unknown>)[Symbol.asyncIterator] === "function") {
+					const outerStream = createAssistantMessageEventStream();
 					void (async () => {
 						try {
-							for await (const ev of rawStream as AsyncIterable<{ type?: string; delta?: string }>) {
-								if (signal.aborted) break;
-								if (ev.type === "thinking_start" || ev.type === "thinking_delta") {
-									const changed = phase !== "thinking";
-									phase = "thinking";
-									if (typeof ev.delta === "string") thinkingChars += ev.delta.length;
-									emitProgress(changed);
-								} else if (ev.type === "text_start" || ev.type === "text_delta") {
-									const changed = phase !== "writing";
-									phase = "writing";
-									if (typeof ev.delta === "string") {
-										summaryChars += ev.delta.length;
-										textTail = (textTail + ev.delta).slice(-400);
-										const heading = extractHeading(textTail);
-										if (heading && heading !== currentSection) {
-											currentSection = heading;
-											emitProgress(true);
-											continue;
+							for await (const ev of rawStream) {
+								outerStream.push(ev);
+								if (!signal.aborted) {
+									if (ev.type === "thinking_start" || ev.type === "thinking_delta") {
+										const changed = phase !== "thinking";
+										phase = "thinking";
+										if (ev.type === "thinking_delta") thinkingChars += ev.delta.length;
+										emitProgress(changed);
+									} else if (ev.type === "text_start" || ev.type === "text_delta") {
+										const changed = phase !== "writing";
+										phase = "writing";
+										if (ev.type === "text_delta") {
+											summaryChars += ev.delta.length;
+											textTail = (textTail + ev.delta).slice(-400);
+											const heading = extractHeading(textTail);
+											if (heading && heading !== currentSection) {
+												currentSection = heading;
+												emitProgress(true);
+												continue;
+											}
 										}
+										emitProgress(changed);
 									}
-									emitProgress(changed);
 								}
 							}
+							outerStream.end(await rawStream.result());
 						} catch {
 							// Stream errors propagate via rawStream.result()
 						}
 					})();
+					return outerStream;
 				}
 				return rawStream;
 			};
@@ -3791,6 +3820,7 @@ export class AgentSession {
 			...result,
 			stageResolution,
 			prewarmedAtSwap: false,
+			prewarmHeadMismatch,
 		};
 	}
 
@@ -3871,6 +3901,7 @@ export class AgentSession {
 			let details: unknown;
 			let stageResolution: CompactionStageResolutionKind;
 			let prewarmedAtSwap = false;
+			let prewarmHeadMismatch = false;
 
 			if (extensionCompaction) {
 				// Extension provided compaction content
@@ -3896,6 +3927,7 @@ export class AgentSession {
 				details = result.details;
 				stageResolution = result.stageResolution ?? "no_stage";
 				prewarmedAtSwap = Boolean(result.prewarmedAtSwap);
+				prewarmHeadMismatch = Boolean(result.prewarmHeadMismatch);
 			}
 
 			if (this._compactionAbortController.signal.aborted) {
@@ -3928,6 +3960,7 @@ export class AgentSession {
 					willRetry: false,
 					stageResolution,
 					prewarmedAtSwap,
+					prewarmHeadMismatch,
 					prewarmScheduled: willSchedulePrewarm,
 				});
 			}
@@ -3941,6 +3974,7 @@ export class AgentSession {
 				details,
 				stageResolution,
 				prewarmedAtSwap,
+				prewarmHeadMismatch,
 			};
 			// compaction_end listeners may submit queued prompts, so expose idle state before notifying them.
 			this._clearManualCompactionState();
@@ -4226,6 +4260,7 @@ export class AgentSession {
 			let details: unknown;
 			let stageResolution: CompactionStageResolutionKind;
 			let prewarmedAtSwap = false;
+			let prewarmHeadMismatch = false;
 
 			if (extensionCompaction) {
 				// Extension provided compaction content
@@ -4251,6 +4286,7 @@ export class AgentSession {
 				details = compactResult.details;
 				stageResolution = compactResult.stageResolution ?? "no_stage";
 				prewarmedAtSwap = Boolean(compactResult.prewarmedAtSwap);
+				prewarmHeadMismatch = Boolean(compactResult.prewarmHeadMismatch);
 			}
 			abortController.signal.throwIfAborted();
 
@@ -4283,6 +4319,7 @@ export class AgentSession {
 					willRetry,
 					stageResolution,
 					prewarmedAtSwap,
+					prewarmHeadMismatch,
 					prewarmScheduled: willSchedulePrewarm,
 				});
 			}
@@ -4296,6 +4333,7 @@ export class AgentSession {
 				details,
 				stageResolution,
 				prewarmedAtSwap,
+				prewarmHeadMismatch,
 			};
 			this._emit({ type: "compaction_end", reason, result, aborted: false, willRetry });
 

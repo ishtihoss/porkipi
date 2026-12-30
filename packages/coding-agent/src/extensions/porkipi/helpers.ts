@@ -7,7 +7,7 @@ import type { ThinkingLevel } from "@earendil-works/pi-agent-core";
 
 export type WatchdogMode = "warn" | "auto" | "off";
 
-export const PORKIPI_VERSION = "0.1.6";
+export const PORKIPI_VERSION = "0.1.7";
 export const PORKIPI_GITHUB_RELEASES_API = "https://api.github.com/repos/ishtihoss/porkipi/releases/latest";
 
 /**
@@ -130,26 +130,39 @@ export function computeBackgroundStagePercent(autoCompactPercent: number): numbe
 	return Math.max(15, Math.round(autoCompactPercent) - 15);
 }
 
+/** Minimum context tokens (~20k verbatim tail + ~16k older turns) before tool-downtime staging starts. */
+export const MIN_TOOL_STAGE_CONTEXT_TOKENS = 36_000;
+
 /**
  * Compute the earlier background pre-staging percentage used strictly during long local tool
- * executions (e.g. 2-12 minute `bash` runs where the remote GPU is 100% idle).
- * At the default 70% auto-compaction threshold, tool-downtime staging begins at 45% and rolls forward.
+ * executions (e.g. multi-minute `bash` runs where the remote GPU is idle).
+ * At the default 70% auto-compaction threshold, rolling text checkpoints begin at 20% (>= 36k tok).
  */
 export function computeToolDowntimeStagePercent(autoCompactPercent: number): number {
+	if (!Number.isFinite(autoCompactPercent) || autoCompactPercent <= 0) return 0;
+	return Math.max(15, Math.round(autoCompactPercent) - 50);
+}
+
+/**
+ * Compute the upper tool-downtime pre-swap band where post-stage NVFP4 RAM-branch pre-warming
+ * activates (`autoCompactPercent - 25`, i.e. 45% at 70%) so early 20-44% stages bank text summaries
+ * without churning unified-RAM branch slots 125k tokens before swap.
+ */
+export function computeToolPrewarmStagePercent(autoCompactPercent: number): number {
 	if (!Number.isFinite(autoCompactPercent) || autoCompactPercent <= 0) return 0;
 	return Math.max(15, Math.round(autoCompactPercent) - 25);
 }
 
 export interface BackgroundStageCheckInput extends AutoCompactCheckInput {
 	stageInFlight?: boolean;
-	/** `"idle"` uses `autoCompactPercent - 15` (55% at 70%); `"tool"` uses `- 25` (45% at 70%) during idle GPU tool waits. */
+	/** `"idle"` uses `autoCompactPercent - 15` (55% at 70%); `"tool"` uses `- 50` (20% at 70%, >= 36k tok) during idle GPU tool waits. */
 	mode?: "idle" | "tool";
 }
 
 /**
  * Decide whether PorkiPi should silently pre-summarize older settled turns in the background
- * (e.g., between 55% and 70% while idle, or from 45% during long local tool waits) so the 70%
- * auto-compaction swaps in nearly instantly (`0ms`).
+ * (e.g., between 55% and 70% while idle, or from 20% / >= 36k tok during long local tool waits)
+ * so the 70% auto-compaction swaps in nearly instantly (`0ms`).
  */
 export function shouldTriggerBackgroundStage(input: BackgroundStageCheckInput): boolean {
 	if (input.autoCompactPercent <= 0 || input.stageInFlight) return false;
@@ -170,6 +183,16 @@ export function shouldTriggerBackgroundStage(input: BackgroundStageCheckInput): 
 		input.lastPostCompactPercent !== undefined && Number.isFinite(input.lastPostCompactPercent)
 			? Math.max(input.autoCompactPercent, input.lastPostCompactPercent + 5)
 			: input.autoCompactPercent;
+	if (input.mode === "tool") {
+		const autoThresholdTokens = (autoThreshold / 100) * input.contextWindow;
+		const effectiveTokens =
+			input.contextTokens != null && Number.isFinite(input.contextTokens)
+				? input.contextTokens
+				: (pct / 100) * input.contextWindow;
+		if (autoThresholdTokens > MIN_TOOL_STAGE_CONTEXT_TOKENS && effectiveTokens < MIN_TOOL_STAGE_CONTEXT_TOKENS) {
+			return false;
+		}
+	}
 	const baseStage =
 		input.mode === "tool"
 			? computeToolDowntimeStagePercent(input.autoCompactPercent)
@@ -429,6 +452,88 @@ export function detectReasoningLoop(thinkingText: string): LoopDetectionResult {
 	return { detected: false };
 }
 
+export interface CrossTurnRedundancyResult {
+	/** Percentage [0..100] of current thinking 5-word shingles already present in previous turn thinking. */
+	overlapPct: number;
+	/** True strictly on high-confidence verbatim/near-verbatim re-derivation (warn-only, never auto-abort). */
+	redundantLoop: boolean;
+	reason?: string;
+	sample?: string;
+}
+
+/**
+ * Measure cross-turn reasoning redundancy between the current turn's scratchpad and the prior turn's
+ * scratchpad without touching thinking effort. Uses bounded O(1) word-5-gram containment plus verbatim
+ * normalized clause matching so brief recaps stay silent while stuck multi-paragraph re-derivations surface.
+ */
+export function detectCrossTurnReasoningRedundancy(
+	currentThinking: string,
+	previousThinking: string,
+): CrossTurnRedundancyResult {
+	if (currentThinking.length < 240 || previousThinking.length < 240) {
+		return { overlapPct: 0, redundantLoop: false };
+	}
+	const curWindow = currentThinking.slice(-4000);
+	const prevWindow = previousThinking.slice(0, 8000);
+	const curWords = curWindow.toLowerCase().match(/[a-z0-9_]+/g) ?? [];
+	const prevWords = prevWindow.toLowerCase().match(/[a-z0-9_]+/g) ?? [];
+	if (curWords.length < 40 || prevWords.length < 40) {
+		return { overlapPct: 0, redundantLoop: false };
+	}
+
+	const prevShingles = new Set<string>();
+	for (let i = 0; i <= prevWords.length - 5; i++) {
+		prevShingles.add(
+			`${prevWords[i]} ${prevWords[i + 1]} ${prevWords[i + 2]} ${prevWords[i + 3]} ${prevWords[i + 4]}`,
+		);
+	}
+	let hits = 0;
+	const totalCurShingles = curWords.length - 4;
+	for (let i = 0; i < totalCurShingles; i++) {
+		const shingle = `${curWords[i]} ${curWords[i + 1]} ${curWords[i + 2]} ${curWords[i + 3]} ${curWords[i + 4]}`;
+		if (prevShingles.has(shingle)) {
+			hits += 1;
+		}
+	}
+	const overlapPct = Math.round((hits / totalCurShingles) * 100);
+	if (curWindow.length < 480 || overlapPct < 70) {
+		return { overlapPct, redundantLoop: false };
+	}
+
+	const extractClauses = (raw: string): string[] =>
+		raw
+			.split(/[\n.!?]+/)
+			.map((s) => s.replace(/\s+/g, " ").trim().toLowerCase())
+			.filter((s) => s.length >= 48 && s.length <= 280);
+
+	const prevClauses = new Set(extractClauses(prevWindow));
+	if (prevClauses.size === 0) {
+		return { overlapPct, redundantLoop: false };
+	}
+
+	const repeatedClauses: string[] = [];
+	const seenCur = new Set<string>();
+	for (const clause of extractClauses(curWindow)) {
+		if (prevClauses.has(clause) && !seenCur.has(clause)) {
+			seenCur.add(clause);
+			repeatedClauses.push(clause);
+		}
+	}
+
+	const longMatch = repeatedClauses.find((c) => c.length >= 64);
+	if (longMatch || repeatedClauses.length >= 2) {
+		const sample = (longMatch ?? repeatedClauses[0]).slice(0, 80);
+		return {
+			overlapPct,
+			redundantLoop: true,
+			reason: `${overlapPct}% 5-gram overlap with prior turn scratchpad`,
+			sample,
+		};
+	}
+
+	return { overlapPct, redundantLoop: false };
+}
+
 /**
  * Render a compact 10-12 cell Matrix hardware progress bar (e.g. `████░░░░░░░░`).
  */
@@ -684,6 +789,14 @@ export interface ProviderTimingsRaw {
 	dflashRounds?: number;
 	dflashDrafted?: number;
 	dflashAccepted?: number;
+	dflashThinkRounds?: number;
+	dflashThinkDrafted?: number;
+	dflashThinkAccepted?: number;
+	thinkDecodeMs?: number;
+	dflashVisRounds?: number;
+	dflashVisDrafted?: number;
+	dflashVisAccepted?: number;
+	visDecodeMs?: number;
 	lookupRounds?: number;
 	lookupAccepted?: number;
 	plainSteps?: number;
@@ -743,6 +856,14 @@ export function parseProviderTimings(raw: unknown): ProviderTimingsRaw | undefin
 		dflashRounds: readFiniteNum(obj, "dflash_rounds"),
 		dflashDrafted: readFiniteNum(obj, "dflash_drafted"),
 		dflashAccepted: readFiniteNum(obj, "dflash_accepted"),
+		dflashThinkRounds: readFiniteNum(obj, "dflash_think_rounds"),
+		dflashThinkDrafted: readFiniteNum(obj, "dflash_think_drafted"),
+		dflashThinkAccepted: readFiniteNum(obj, "dflash_think_accepted"),
+		thinkDecodeMs: readFiniteNum(obj, "think_decode_ms"),
+		dflashVisRounds: readFiniteNum(obj, "dflash_vis_rounds"),
+		dflashVisDrafted: readFiniteNum(obj, "dflash_vis_drafted"),
+		dflashVisAccepted: readFiniteNum(obj, "dflash_vis_accepted"),
+		visDecodeMs: readFiniteNum(obj, "vis_decode_ms"),
 		lookupRounds: readFiniteNum(obj, "lookup_rounds"),
 		lookupAccepted: readFiniteNum(obj, "lookup_accepted"),
 		plainSteps: readFiniteNum(obj, "plain_steps"),
@@ -759,6 +880,18 @@ export function parseProviderTimings(raw: unknown): ProviderTimingsRaw | undefin
 	};
 	const hasAny = Object.values(parsed).some((v) => v !== undefined);
 	return hasAny ? parsed : undefined;
+}
+
+export function computeSpanDflashMetrics(
+	rounds?: number,
+	drafted?: number,
+	accepted?: number,
+): { tokPerRound?: number; alpha?: number } {
+	if (rounds === undefined || rounds <= 0) return {};
+	const tokPerRound = ((accepted ?? 0) + rounds) / rounds;
+	const meanDepth = drafted !== undefined && drafted > 0 ? drafted / rounds : undefined;
+	const alpha = meanDepth !== undefined ? solveSpeculativeAlpha(tokPerRound, meanDepth) : undefined;
+	return { tokPerRound, alpha };
 }
 
 export interface ModelArchSpec {
@@ -1384,6 +1517,14 @@ export interface TurnMetrics {
 	dflashRounds?: number;
 	dflashDrafted?: number;
 	dflashAccepted?: number;
+	dflashThinkRounds?: number;
+	dflashThinkDrafted?: number;
+	dflashThinkAccepted?: number;
+	thinkDecodeMs?: number;
+	dflashVisRounds?: number;
+	dflashVisDrafted?: number;
+	dflashVisAccepted?: number;
+	visDecodeMs?: number;
 	lookupRounds?: number;
 	lookupAccepted?: number;
 	plainSteps?: number;
@@ -1395,6 +1536,19 @@ export interface TurnMetrics {
 	dflashTokPerRound?: number;
 	/** Solved geometric per-token acceptance probability α ∈ [0, 1]. */
 	dflashAlpha?: number;
+	/** Think-span vs visible-span speculative acceptance & phase decode throughput. */
+	dflashThinkTokPerRound?: number;
+	dflashThinkAlpha?: number;
+	thinkDecodeTokPerSec?: number;
+	dflashVisTokPerRound?: number;
+	dflashVisAlpha?: number;
+	visDecodeTokPerSec?: number;
+	/** Cross-turn reasoning scratchpad 5-gram overlap percentage [0..100] when >= 15%. */
+	thinkRedundancyPct?: number;
+	/** Correlated KV pre-warm record immediately preceding this turn. */
+	prewarmSource?: "post_stage" | "post_compact" | "session_resume";
+	prewarmOutcome?: "parked" | "aborted" | "error";
+	prewarmVerified?: boolean;
 	/** Estimated prefill time saved by KV prefix reuse, in ms. */
 	estPrefillSavedMs?: number;
 	/** Exact character counts for BPE chars/tok efficiency. */
@@ -1476,6 +1630,15 @@ export function formatToolBgCompactionStatus(
 			activeOnGpu: false,
 		};
 	}
+	if (bg.staged) {
+		return {
+			statusMessage: "checkpoint staged (/compact 0ms)",
+			badgeLabel: "STAGE READY",
+			liveInsight: `[TOOL: ${tool}] Rolling checkpoint staged on idle GPU while ${tool} runs (live KV cached in VRAM; ${targetPct}% swap pre-staged)`,
+			tone: "muted",
+			activeOnGpu: false,
+		};
+	}
 	return undefined;
 }
 
@@ -1513,7 +1676,11 @@ export function buildLearningMicroInsight(
 			const tool = live.activeToolName ?? "tool";
 			const bgUi = formatToolBgCompactionStatus(tool, live.bgCompaction);
 			if (bgUi) return bgUi.liveInsight;
-			return `[TOOL: ${tool}] GPU paused while host executes ${tool}; its output will return to Prefill next`;
+			const kvPrefixNote =
+				live.contextTokens && live.contextTokens > 0
+					? `${formatCompactCount(live.contextTokens)} KV cached in VRAM`
+					: "Live KV cached in VRAM";
+			return `[TOOL: ${tool}] ${kvPrefixNote} while host runs ${tool}; tool output returns to Prefill next`;
 		}
 		if (live.phase === "thinking") {
 			const tokStr = live.estTokens ? `~${formatCompactCount(live.estTokens)} tok` : "tokens";
@@ -2057,6 +2224,17 @@ export function buildExplainTabContent(
 			lines.push(
 				`3. DFlash α Math  ${alphaStr} (avg k=${meanK.toFixed(1)}) → (1−α^(k+1))/(1−α) = ${m.dflashTokPerRound.toFixed(2)} tok/pass (${m.dflashTokPerRound.toFixed(2)}x vs 1-tok pass)`,
 			);
+			if (m.dflashThinkTokPerRound !== undefined || m.dflashVisTokPerRound !== undefined) {
+				const thPart =
+					m.dflashThinkTokPerRound !== undefined
+						? `think ${m.dflashThinkTokPerRound.toFixed(2)}x${m.dflashThinkAlpha !== undefined ? ` (α=${(m.dflashThinkAlpha * 100).toFixed(0)}%)` : ""}`
+						: undefined;
+				const visPart =
+					m.dflashVisTokPerRound !== undefined
+						? `visible ${m.dflashVisTokPerRound.toFixed(2)}x${m.dflashVisAlpha !== undefined ? ` (α=${(m.dflashVisAlpha * 100).toFixed(0)}%)` : ""}`
+						: undefined;
+				lines.push(`   Span split: ${[thPart, visPart].filter(Boolean).join(" · ")}`);
+			}
 			if (slotStr) {
 				lines.push(`   Empirical slot survival across ${slotDenom} speculative passes${slotStr}`);
 			}
@@ -2313,7 +2491,11 @@ export function formatTurnSummaryLine(m: TurnMetrics): string {
 	}
 	if (m.dflashTokPerRound && m.dflashTokPerRound >= 1.1) {
 		const alphaNote = m.dflashAlpha !== undefined ? ` α=${Math.round(m.dflashAlpha * 100)}%` : "";
-		parts.push(`DFLASH ${m.dflashTokPerRound.toFixed(2)}x${alphaNote}`);
+		const spanNote =
+			m.dflashThinkTokPerRound !== undefined && m.dflashVisTokPerRound !== undefined
+				? ` (th ${m.dflashThinkTokPerRound.toFixed(1)}x / vis ${m.dflashVisTokPerRound.toFixed(1)}x)`
+				: "";
+		parts.push(`DFLASH ${m.dflashTokPerRound.toFixed(2)}x${alphaNote}${spanNote}`);
 	}
 	const arch = resolveModelArchSpec(m.modelId, {
 		targetWeightBytes: m.targetWeightBytes,
@@ -2334,8 +2516,9 @@ export function formatTurnSummaryLine(m: TurnMetrics): string {
 	}
 	if (m.kvHitRate !== undefined) {
 		const displayKv = m.kvHitRate > 99 && m.kvHitRate < 100 ? 99 : Math.round(m.kvHitRate);
+		const pwNote = m.prewarmSource && m.prewarmOutcome ? `, pw=${m.prewarmSource}:${m.prewarmOutcome}` : "";
 		parts.push(
-			`KV ${displayKv}% (${formatCompactCount(m.promptReused)} reused / ${formatCompactCount(m.promptNew)} new)`,
+			`KV ${displayKv}% (${formatCompactCount(m.promptReused)} reused / ${formatCompactCount(m.promptNew)} new${pwNote})`,
 		);
 	}
 	if (m.bpeCharsPerToken !== undefined && m.predictedTokens >= 16) {

@@ -36,11 +36,33 @@ import {
 	type ThemeColor,
 	type ThemeColorValues,
 	type ThemeToken,
+	type ThemeTokenDescriptor,
 } from "./theme-tokens.ts";
 
 export { SYSTEM_THEME_NAME } from "./system-theme.ts";
+export const PORKIPI_THEME_NAME = "porkipi";
+export const MATRIX_THEME_NAME = "matrix";
+/** Legacy theme name from PorkiPi v0.1.x; aliases to the new default PorkiPi scheme on upgrade. */
 export const PORKICODER_THEME_NAME = "porkicoder";
-export const DEFAULT_THEME_NAME = APP_NAME === "porkipi" ? PORKICODER_THEME_NAME : SYSTEM_THEME_NAME;
+export const DEFAULT_THEME_NAME = APP_NAME === "porkipi" ? PORKIPI_THEME_NAME : SYSTEM_THEME_NAME;
+
+function normalizeThemeName(name: string): string {
+	return APP_NAME === "porkipi" && name === PORKICODER_THEME_NAME ? PORKIPI_THEME_NAME : name;
+}
+
+/** Normalize a theme setting (single name or automatic light/dark pair), mapping legacy v0.1.x aliases. */
+export function normalizeThemeSetting(themeSetting: string): string {
+	const autoTheme = parseAutoThemeSetting(themeSetting);
+	if (autoTheme) {
+		const lightTheme = normalizeThemeName(autoTheme.lightTheme);
+		const darkTheme = normalizeThemeName(autoTheme.darkTheme);
+		return lightTheme === autoTheme.lightTheme && darkTheme === autoTheme.darkTheme
+			? themeSetting
+			: `${lightTheme}/${darkTheme}`;
+	}
+	if (themeSetting.includes("/")) return themeSetting;
+	return normalizeThemeName(themeSetting);
+}
 
 // ============================================================================
 // Types & Schema
@@ -107,20 +129,22 @@ function resolveThemeColors<T extends Record<string, ColorValue>>(
 	return resolved as Record<keyof T, string | number>;
 }
 
-function withThemeTokenFallbacks<Value>(values: ThemeColorValues<Value>): ResolvedThemeColorValues<Value> {
-	const resolved = { ...values } as Partial<ResolvedThemeColorValues<Value>>;
-	for (const [rawName, descriptor] of Object.entries(THEME_TOKENS)) {
-		if (!("fallback" in descriptor)) continue;
-		const name = rawName as ThemeToken;
+function withThemeTokenFallbacks(values: ThemeColorValues<string | number>): ResolvedThemeColorValues<string | number> {
+	const resolved = { ...values } as Partial<ResolvedThemeColorValues<string | number>>;
+	for (const [name, descriptor] of Object.entries(THEME_TOKENS) as [ThemeToken, ThemeTokenDescriptor][]) {
 		if (resolved[name] !== undefined) continue;
-		const fallback = descriptor.fallback as ThemeToken;
-		const fallbackValue = resolved[fallback];
-		if (fallbackValue === undefined) {
-			throw new Error(`Theme token ${rawName} has unresolved fallback ${descriptor.fallback}`);
+		if (descriptor.fallback !== undefined) {
+			const fallback = descriptor.fallback as ThemeToken;
+			const fallbackValue = resolved[fallback];
+			if (fallbackValue === undefined) {
+				throw new Error(`Theme token ${name} has unresolved fallback ${descriptor.fallback}`);
+			}
+			resolved[name] = fallbackValue;
+		} else if (descriptor.defaultValue !== undefined) {
+			resolved[name] = descriptor.defaultValue;
 		}
-		resolved[name] = fallbackValue;
 	}
-	return resolved as ResolvedThemeColorValues<Value>;
+	return resolved as ResolvedThemeColorValues<string | number>;
 }
 
 // ============================================================================
@@ -195,7 +219,7 @@ export class Theme {
 	// Tokens set to "" have no color of their own; `colors` fills them from the terminal defaults.
 	private readonly concreteColors: Partial<Record<ThemeToken, Color>> = {};
 	private readonly defaultForegroundTokens: ThemeToken[] = [];
-	private readonly defaultBackgroundTokens: ThemeToken[] = [];
+	private readonly defaultBackgroundTokens = new Set<ThemeBg>();
 	// Foreground tokens rendered faint (SGR 2) on top of their color.
 	private readonly dimTokens: ReadonlySet<ThemeColor>;
 	private readonly ownAppearance: ThemeAppearance | undefined;
@@ -227,7 +251,11 @@ export class Theme {
 		// Returns the escape sequence for the token's own slot.
 		const addToken = (token: ThemeToken, value: string | number, isBackground: boolean): string => {
 			if (value === "") {
-				(isBackground ? this.defaultBackgroundTokens : this.defaultForegroundTokens).push(token);
+				if (isBackground) {
+					this.defaultBackgroundTokens.add(token as ThemeBg);
+				} else {
+					this.defaultForegroundTokens.push(token);
+				}
 				return isBackground ? "\x1b[49m" : "\x1b[39m";
 			}
 			const color = parseColor(value);
@@ -305,6 +333,11 @@ export class Theme {
 	bg(color: ThemeBg, text: string): string {
 		const ansi = this.tokenAnsi(this.bgAnsi, color);
 		return `${ansi}${text}\x1b[49m`;
+	}
+
+	/** Whether a background token defines an explicit color rather than terminal default (""). */
+	hasBgColor(color: ThemeBg): boolean {
+		return this.bgAnsi.has(color) && !this.defaultBackgroundTokens.has(color);
 	}
 
 	private tokenAnsi<T extends ThemeToken>(ansi: Map<T, string>, token: T): string {
@@ -385,9 +418,11 @@ function getBuiltinThemes(): Record<string, ThemeJson> {
 		const themesDir = getThemesDir();
 		const darkPath = path.join(themesDir, "dark.json");
 		const lightPath = path.join(themesDir, "light.json");
-		const porkicoderPath = path.join(themesDir, "porkicoder.json");
+		const porkipiPath = path.join(themesDir, "porkipi.json");
+		const matrixPath = path.join(themesDir, "matrix.json");
 		BUILTIN_THEMES = {
-			porkicoder: JSON.parse(stripBom(fs.readFileSync(porkicoderPath, "utf-8"))) as ThemeJson,
+			porkipi: JSON.parse(stripBom(fs.readFileSync(porkipiPath, "utf-8"))) as ThemeJson,
+			matrix: JSON.parse(stripBom(fs.readFileSync(matrixPath, "utf-8"))) as ThemeJson,
 			dark: JSON.parse(stripBom(fs.readFileSync(darkPath, "utf-8"))) as ThemeJson,
 			light: JSON.parse(stripBom(fs.readFileSync(lightPath, "utf-8"))) as ThemeJson,
 		};
@@ -431,18 +466,14 @@ export function getAvailableThemesWithPaths(): ThemeInfo[] {
 		addTheme({ name, path: theme.sourcePath });
 	}
 
-	// Default theme comes first (PorkiCoder Matrix in porkipi, system otherwise).
-	return result.sort((a, b) =>
-		a.name === DEFAULT_THEME_NAME
-			? -1
-			: b.name === DEFAULT_THEME_NAME
-				? 1
-				: a.name === SYSTEM_THEME_NAME
-					? -1
-					: b.name === SYSTEM_THEME_NAME
-						? 1
-						: a.name.localeCompare(b.name),
-	);
+	// Default theme comes first (porkipi, then matrix in porkipi; system otherwise).
+	const rank = (name: string): number => {
+		if (name === DEFAULT_THEME_NAME) return 0;
+		if (APP_NAME === "porkipi" && name === MATRIX_THEME_NAME) return 1;
+		if (name === SYSTEM_THEME_NAME) return 2;
+		return 3;
+	};
+	return result.sort((a, b) => rank(a.name) - rank(b.name) || a.name.localeCompare(b.name));
 }
 
 function getCustomThemeInfos(): ThemeInfo[] {
@@ -459,7 +490,7 @@ function getCustomThemeInfos(): ThemeInfo[] {
 		const themePath = path.join(customThemesDir, file);
 		try {
 			const customTheme = loadThemeFromPath(themePath);
-			if (customTheme.name) {
+			if (customTheme.name && !(APP_NAME === "porkipi" && customTheme.name === PORKICODER_THEME_NAME)) {
 				result.push({ name: customTheme.name, path: themePath });
 			}
 		} catch {
@@ -497,25 +528,26 @@ function parseThemeJsonContent(label: string, content: string): ThemeJson {
 }
 
 function loadThemeJson(name: string): ThemeJson {
+	const resolvedName = normalizeThemeName(name);
 	const builtinThemes = getBuiltinThemes();
-	if (name in builtinThemes) {
-		return builtinThemes[name];
+	if (resolvedName in builtinThemes) {
+		return builtinThemes[resolvedName];
 	}
-	const registeredTheme = registeredThemes.get(name);
+	const registeredTheme = registeredThemes.get(resolvedName);
 	if (registeredTheme?.sourcePath) {
 		const content = fs.readFileSync(registeredTheme.sourcePath, "utf-8");
 		return parseThemeJsonContent(registeredTheme.sourcePath, content);
 	}
 	if (registeredTheme) {
-		throw new Error(`Theme "${name}" does not have a source path for export`);
+		throw new Error(`Theme "${resolvedName}" does not have a source path for export`);
 	}
 	const customThemesDir = getCustomThemesDir();
-	const themePath = path.join(customThemesDir, `${name}.json`);
+	const themePath = path.join(customThemesDir, `${resolvedName}.json`);
 	if (!fs.existsSync(themePath)) {
 		throw new Error(`Theme not found: ${name}`);
 	}
 	const content = fs.readFileSync(themePath, "utf-8");
-	return parseThemeJsonContent(name, content);
+	return parseThemeJsonContent(resolvedName, content);
 }
 
 function splitThemeColors(colors: ResolvedThemeColorValues<string | number>): {
@@ -567,13 +599,14 @@ export function loadThemeFromPath(themePath: string, mode?: TerminalColorMode): 
 }
 
 function loadTheme(name: string, mode?: TerminalColorMode): Theme {
+	const resolvedName = normalizeThemeName(name);
 	// The system theme name is reserved: it takes precedence over custom themes of the same name.
-	if (name === SYSTEM_THEME_NAME) return createSystemTheme(mode);
-	const registeredTheme = registeredThemes.get(name);
+	if (resolvedName === SYSTEM_THEME_NAME) return createSystemTheme(mode);
+	const registeredTheme = registeredThemes.get(resolvedName);
 	if (registeredTheme) {
 		return registeredTheme;
 	}
-	const themeJson = loadThemeJson(name);
+	const themeJson = loadThemeJson(resolvedName);
 	return createTheme(themeJson, mode);
 }
 
@@ -610,10 +643,10 @@ export function resolveThemeSetting(
 ): string | undefined {
 	const autoTheme = parseAutoThemeSetting(themeSetting);
 	if (autoTheme) {
-		return terminalTheme === "light" ? autoTheme.lightTheme : autoTheme.darkTheme;
+		return normalizeThemeName(terminalTheme === "light" ? autoTheme.lightTheme : autoTheme.darkTheme);
 	}
 	if (themeSetting?.includes("/")) return undefined;
-	if (typeof themeSetting === "string") return themeSetting;
+	if (typeof themeSetting === "string") return normalizeThemeName(themeSetting);
 	return undefined;
 }
 
@@ -697,7 +730,7 @@ export function setRegisteredThemes(themes: Theme[]): void {
 }
 
 export function initTheme(themeName?: string, enableWatcher: boolean = false): void {
-	const name = themeName ?? DEFAULT_THEME_NAME;
+	const name = normalizeThemeName(themeName ?? DEFAULT_THEME_NAME);
 	currentThemeName = name;
 	try {
 		setGlobalTheme(loadTheme(name));
@@ -713,9 +746,10 @@ export function initTheme(themeName?: string, enableWatcher: boolean = false): v
 }
 
 export function setTheme(name: string, enableWatcher: boolean = false): { success: boolean; error?: string } {
-	currentThemeName = name;
+	const resolvedName = normalizeThemeName(name);
+	currentThemeName = resolvedName;
 	try {
-		setGlobalTheme(loadTheme(name));
+		setGlobalTheme(loadTheme(resolvedName));
 		if (enableWatcher) {
 			startThemeWatcher();
 		}
@@ -752,12 +786,7 @@ function startThemeWatcher(): void {
 	stopThemeWatcher();
 
 	// Only watch if it's a custom theme (not built-in)
-	if (
-		!currentThemeName ||
-		currentThemeName === "dark" ||
-		currentThemeName === "light" ||
-		currentThemeName === SYSTEM_THEME_NAME
-	) {
+	if (!currentThemeName || currentThemeName === SYSTEM_THEME_NAME || currentThemeName in getBuiltinThemes()) {
 		return;
 	}
 
@@ -844,7 +873,7 @@ export function stopThemeWatcher(): void {
  * Used by HTML export to generate CSS custom properties.
  */
 export function getResolvedThemeColors(themeName?: string): Record<string, string> {
-	const colors = loadTheme(themeName ?? currentThemeName ?? SYSTEM_THEME_NAME).colors;
+	const colors = loadTheme(themeName ?? currentThemeName ?? DEFAULT_THEME_NAME).colors;
 	return Object.fromEntries(Object.entries(colors).map(([token, color]) => [token, colorToHex(color)]));
 }
 
@@ -852,7 +881,7 @@ export function getResolvedThemeColors(themeName?: string): Record<string, strin
  * Check if a theme is a "light" theme (for CSS that needs light/dark variants).
  */
 export function isLightTheme(themeName?: string): boolean {
-	return loadTheme(themeName ?? currentThemeName ?? SYSTEM_THEME_NAME).appearance === "light";
+	return loadTheme(themeName ?? currentThemeName ?? DEFAULT_THEME_NAME).appearance === "light";
 }
 
 /**
@@ -864,7 +893,7 @@ export function getThemeExportColors(themeName?: string): {
 	cardBg?: string;
 	infoBg?: string;
 } {
-	const name = themeName ?? currentThemeName ?? SYSTEM_THEME_NAME;
+	const name = themeName ?? currentThemeName ?? DEFAULT_THEME_NAME;
 	if (name === SYSTEM_THEME_NAME) return {};
 	try {
 		const themeJson = loadThemeJson(name);
@@ -1080,7 +1109,8 @@ export function getMarkdownTheme(): MarkdownTheme {
 		heading: (text: string) => theme.fg("mdHeading", text),
 		link: (text: string) => theme.fg("mdLink", text),
 		linkUrl: (text: string) => theme.fg("mdLinkUrl", text),
-		code: (text: string) => theme.fg("mdCode", text),
+		code: (text: string) =>
+			theme.hasBgColor("mdCodeBg") ? theme.bg("mdCodeBg", theme.fg("mdCode", text)) : theme.fg("mdCode", text),
 		codeBlock: (text: string) => theme.fg("mdCodeBlock", text),
 		codeBlockBorder: (text: string) => theme.fg("mdCodeBlockBorder", text),
 		quote: (text: string) => theme.fg("mdQuote", text),

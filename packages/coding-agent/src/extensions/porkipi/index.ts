@@ -1047,7 +1047,7 @@ export default function porkipiExtension(pi: ExtensionAPI) {
 						thm.bold(thm.fg("warning", `${spin} ${titleTag}${passPart}`)) +
 						" " +
 						thm.fg("borderMuted", "[") +
-						thm.fg(pct >= 90 ? "accent" : "warning", bar) +
+						thm.fg(pct >= 90 ? "success" : "warning", bar) +
 						thm.fg("borderMuted", "] ") +
 						thm.bold(thm.fg("text", `${pct}%`)) +
 						thm.fg("borderMuted", " · ") +
@@ -1487,7 +1487,7 @@ export default function porkipiExtension(pi: ExtensionAPI) {
 					return (
 						thm.bold(thm.fg("warning", `COMPACT ${pct}%`)) +
 						thm.fg("borderMuted", " [") +
-						thm.fg(pct >= 90 ? "accent" : "warning", bar) +
+						thm.fg(pct >= 90 ? "success" : "warning", bar) +
 						thm.fg("borderMuted", "]") +
 						thm.fg("dim", ` ${secs}`)
 					);
@@ -1524,7 +1524,7 @@ export default function porkipiExtension(pi: ExtensionAPI) {
 					return thm.bold(thm.fg("warning", `TOOL ${toolName}`)) + thm.fg("dim", ` ${secs}`) + bgBadge;
 				}
 				// Idle: show last turn PGX telemetry
-				const parts: string[] = [thm.fg("accent", "READY")];
+				const parts: string[] = [thm.fg("success", "READY")];
 				const idleBg = getBgCompactionUiState(ctx);
 				if (idleBg?.inFlight) {
 					parts.push(thm.bold(thm.fg("accent", "BG COMPACT")));
@@ -1539,9 +1539,9 @@ export default function porkipiExtension(pi: ExtensionAPI) {
 					const dfText = `DFLASH ${lt.dflashTokPerRound.toFixed(1)}x`;
 					parts.push(
 						lt.dflashTokPerRound >= 3.0
-							? thm.fg("mdLink", dfText)
+							? thm.fg("success", dfText)
 							: lt.dflashTokPerRound >= 2.0
-								? thm.fg("accent", dfText)
+								? thm.fg("mdLink", dfText)
 								: thm.fg("muted", dfText),
 					);
 				}
@@ -1557,9 +1557,9 @@ export default function porkipiExtension(pi: ExtensionAPI) {
 						const bwText = `BW ${bwPct}%`;
 						parts.push(
 							bwPct >= 80
-								? thm.fg("mdLink", bwText)
+								? thm.fg("success", bwText)
 								: bwPct >= 50
-									? thm.fg("accent", bwText)
+									? thm.fg("mdLink", bwText)
 									: thm.fg("dim", bwText),
 						);
 					}
@@ -1576,7 +1576,7 @@ export default function porkipiExtension(pi: ExtensionAPI) {
 					const kvText = `KV ${displayPct}%`;
 					parts.push(
 						pct >= 80
-							? thm.fg("accent", kvText)
+							? thm.fg("success", kvText)
 							: pct >= 40
 								? thm.fg("warning", kvText)
 								: thm.fg("error", kvText),
@@ -1608,7 +1608,7 @@ export default function porkipiExtension(pi: ExtensionAPI) {
 					const ctxPercent = usage?.percent ?? (ctxWindow > 0 ? (ctxTokens / ctxWindow) * 100 : 0);
 					const bar = renderContextBar(ctxPercent / 100, 10);
 
-					// Local 30B quality/prefill color thresholds: green < 32k, mint 32-64k, amber 64-128k, red > 128k (or > 75%)
+					// Local 30B quality/prefill color thresholds: green < 32k, accent/link 32-64k, amber 64-128k, red > 128k (or > 75%)
 					const barColor =
 						ctxTokens > 128_000 || ctxPercent > 75
 							? "error"
@@ -1616,7 +1616,7 @@ export default function porkipiExtension(pi: ExtensionAPI) {
 								? "warning"
 								: ctxTokens > 32_000
 									? "mdLink"
-									: "accent";
+									: "success";
 
 					const ctxDisplay =
 						usage?.tokens != null
@@ -1708,7 +1708,7 @@ export default function porkipiExtension(pi: ExtensionAPI) {
 								: undefined;
 					if (confPct !== undefined) {
 						const clampedConf = Math.max(0, Math.min(100, confPct));
-						const confColor = clampedConf < 50 ? "warning" : clampedConf >= 75 ? "accent" : "muted";
+						const confColor = clampedConf < 50 ? "warning" : clampedConf >= 75 ? "success" : "muted";
 						leftStats.push(thm.fg(confColor, `conf ${clampedConf}%`));
 					}
 					if (
@@ -3272,7 +3272,7 @@ export default function porkipiExtension(pi: ExtensionAPI) {
 						? thm.bold(thm.fg("error", status !== undefined ? `HTTP ${status} ERROR` : "ERROR"))
 						: status !== undefined
 							? status >= 200 && status < 400
-								? thm.fg("accent", `HTTP ${status}`)
+								? thm.fg("success", `HTTP ${status}`)
 								: thm.fg("error", `HTTP ${status}`)
 							: thm.fg("muted", "done");
 					const dur =
@@ -3357,7 +3357,7 @@ export default function porkipiExtension(pi: ExtensionAPI) {
 					label: "stats",
 					description: "Show last turn PGX speed, DFlash, TTFT, and KV cache stats",
 				},
-				{ value: "hud on", label: "hud on", description: "Enable PorkiCoder Matrix telemetry footer" },
+				{ value: "hud on", label: "hud on", description: "Enable PorkiPi telemetry footer" },
 				{ value: "hud off", label: "hud off", description: "Restore built-in Pi footer" },
 				{
 					value: "learn on",
@@ -3452,7 +3452,7 @@ export default function porkipiExtension(pi: ExtensionAPI) {
 				config.hud = val === "on";
 				savePorkiPiConfig(config);
 				installPorkiFooter(ctx);
-				ctx.ui.notify(`PorkiPi Matrix HUD footer: ${val}`, "info");
+				ctx.ui.notify(`PorkiPi HUD footer: ${val}`, "info");
 				return;
 			}
 

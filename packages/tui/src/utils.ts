@@ -923,11 +923,13 @@ function updateTrackerFromText(text: string, tracker: AnsiCodeTracker): void {
 	}
 }
 
+const pooledBackgroundTracker = new AnsiCodeTracker();
+
 /** Return only the background color active at the end of an ANSI-styled string. */
 export function getActiveBackgroundAnsi(text: string): string {
-	const tracker = new AnsiCodeTracker();
-	updateTrackerFromText(text, tracker);
-	return tracker.getActiveBackgroundCode();
+	pooledBackgroundTracker.clear();
+	updateTrackerFromText(text, pooledBackgroundTracker);
+	return pooledBackgroundTracker.getActiveBackgroundCode();
 }
 
 /**
@@ -1238,6 +1240,82 @@ function breakLongWord(word: string, width: number, tracker: AnsiCodeTracker): s
 }
 
 /**
+ * Whether an SGR sequence leaves the background reset to terminal default (via SGR 0, empty SGR, or SGR 49)
+ * without re-establishing another background color later in the same sequence.
+ */
+function sgrResetsBackground(sgrCode: string): boolean {
+	if (!sgrCode.endsWith("m")) return false;
+	const params = sgrCode.slice(2, -1);
+	if (params === "" || params === "0") return true;
+	const parts = params.split(";");
+	let resetsBg = false;
+	let i = 0;
+	while (i < parts.length) {
+		const raw = parts[i];
+		const code = raw === "" ? 0 : Number.parseInt(raw, 10);
+		if (code === 38 || code === 48) {
+			if (parts[i + 1] === "5" && parts[i + 2] !== undefined) {
+				if (code === 48) resetsBg = false;
+				i += 3;
+				continue;
+			}
+			if (parts[i + 1] === "2" && parts[i + 4] !== undefined) {
+				if (code === 48) resetsBg = false;
+				i += 5;
+				continue;
+			}
+		}
+		if (code === 0 || code === 49) {
+			resetsBg = true;
+		} else if ((code >= 40 && code <= 47) || (code >= 100 && code <= 107)) {
+			resetsBg = false;
+		}
+		i++;
+	}
+	return resetsBg;
+}
+
+/**
+ * Apply background color to an already-padded line, restoring the outer background after any inner
+ * background reset (such as inline code pills or full SGR resets).
+ */
+export function applyBackgroundToPaddedLine(paddedLine: string, bgFn: (text: string) => string): string {
+	if (!paddedLine.includes("\x1b[")) {
+		return bgFn(paddedLine);
+	}
+	const sentinel = "\u0000";
+	const sample = bgFn(sentinel);
+	const sentinelIndex = sample.indexOf(sentinel);
+	const bgOpen = sentinelIndex > 0 ? sample.slice(0, sentinelIndex) : "";
+	if (!bgOpen || bgOpen === "\x1b[49m") {
+		return bgFn(paddedLine);
+	}
+
+	let content = "";
+	let cursor = 0;
+	let esc = paddedLine.indexOf("\x1b[", cursor);
+	while (esc !== -1) {
+		const ansi = extractAnsiCode(paddedLine, esc);
+		if (!ansi) {
+			esc = paddedLine.indexOf("\x1b[", esc + 2);
+			continue;
+		}
+		if (ansi.code === "\x1b[49m") {
+			content += paddedLine.slice(cursor, esc) + bgOpen;
+			cursor = esc + ansi.length;
+		} else if (sgrResetsBackground(ansi.code)) {
+			content += paddedLine.slice(cursor, esc + ansi.length) + bgOpen;
+			cursor = esc + ansi.length;
+		}
+		esc = paddedLine.indexOf("\x1b[", esc + ansi.length);
+	}
+	if (cursor === 0) {
+		return bgFn(paddedLine);
+	}
+	return bgFn(content + paddedLine.slice(cursor));
+}
+
+/**
  * Apply background color to a line, padding to full width.
  *
  * @param line - Line of text (may contain ANSI codes)
@@ -1246,14 +1324,9 @@ function breakLongWord(word: string, width: number, tracker: AnsiCodeTracker): s
  * @returns Line with background applied and padded to width
  */
 export function applyBackgroundToLine(line: string, width: number, bgFn: (text: string) => string): string {
-	// Calculate padding needed
 	const visibleLen = visibleWidth(line);
 	const paddingNeeded = Math.max(0, width - visibleLen);
-	const padding = " ".repeat(paddingNeeded);
-
-	// Apply background to content + padding
-	const withPadding = line + padding;
-	return bgFn(withPadding);
+	return applyBackgroundToPaddedLine(line + " ".repeat(paddingNeeded), bgFn);
 }
 
 /**

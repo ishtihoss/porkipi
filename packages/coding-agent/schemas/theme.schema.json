@@ -215,6 +215,10 @@
           "$ref": "#/$defs/ColorValue",
           "description": "Markdown inline code"
         },
+        "mdCodeBg": {
+          "$ref": "#/$defs/ColorValue",
+          "description": "Markdown inline code background (terminal default when omitted)"
+        },
         "mdCodeBlock": {
           "$ref": "#/$defs/ColorValue",
           "description": "Markdown code block content"
@@ -320,7 +324,7 @@
           "description": "Editor border color in bash mode"
         }
       },
-      "description": "Theme color definitions (scrollbar, thinkingMax, and search highlight colors are optional and use compatible fallbacks)",
+      "description": "Theme color definitions (scrollbar, thinkingMax, mdCodeBg, and search highlight colors are optional and use compatible fallbacks)",
       "additionalProperties": false
     },
     "export": {

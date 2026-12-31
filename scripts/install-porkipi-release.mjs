@@ -31,7 +31,11 @@ const releaseCli = join(releaseDir, "cli.js");
 mkdirSync(releasesDir, { recursive: true });
 mkdirSync(dirname(binLink), { recursive: true });
 
-// 1. Compile TypeScript + copy static assets (does NOT touch dist/bundle or previous dist/releases/*)
+// 1. Rebuild pi-tui so bundled releases always pick up TUI changes, then compile coding-agent + static assets
+execFileSync("npm", ["--prefix", join(repoRoot, "packages", "tui"), "run", "build"], {
+	cwd: repoRoot,
+	stdio: "inherit",
+});
 execFileSync("npm", ["run", "build:unbundled"], {
 	cwd: codingAgentDir,
 	stdio: "inherit",

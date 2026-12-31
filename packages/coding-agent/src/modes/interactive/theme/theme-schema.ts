@@ -36,7 +36,8 @@ function themeTokenProperties(tokens: ThemeTokenDescriptors): TProperties {
 	const properties: TProperties = {};
 	for (const [name, descriptor] of Object.entries(tokens)) {
 		const schema = colorValue(descriptor.description);
-		properties[name] = descriptor.fallback === undefined ? schema : Type.Optional(schema);
+		properties[name] =
+			descriptor.fallback === undefined && descriptor.defaultValue === undefined ? schema : Type.Optional(schema);
 	}
 	return properties;
 }
@@ -44,7 +45,7 @@ function themeTokenProperties(tokens: ThemeTokenDescriptors): TProperties {
 const ThemeColorsSchema = Type.Unsafe<ThemeColorValues<ThemeColorValue>>(
 	Type.Object(themeTokenProperties(THEME_TOKENS), {
 		description:
-			"Theme color definitions (scrollbar, thinkingMax, and search highlight colors are optional and use compatible fallbacks)",
+			"Theme color definitions (scrollbar, thinkingMax, mdCodeBg, and search highlight colors are optional and use compatible fallbacks)",
 		additionalProperties: false,
 	}),
 );

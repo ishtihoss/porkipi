@@ -28,6 +28,8 @@ import {
 } from "../../../core/settings-manager.ts";
 import {
 	getSettingsListTheme,
+	MATRIX_THEME_NAME,
+	PORKIPI_THEME_NAME,
 	parseAutoThemeSetting,
 	SYSTEM_THEME_NAME,
 	type TerminalTheme,
@@ -242,12 +244,21 @@ function modelItemLabel(model: Model<any>): string {
 	return `${model.id} ${theme.fg("muted", `[${model.provider}]`)}`;
 }
 
+const THEME_DESCRIPTIONS: Record<string, string> = {
+	[SYSTEM_THEME_NAME]: "Theme created from your terminal's colors",
+	[PORKIPI_THEME_NAME]: "Default PorkiPi dark palette",
+	[MATRIX_THEME_NAME]: "Classic green Matrix palette",
+};
+
 function themeItems(availableThemes: string[], currentTheme: string): SelectItem[] {
-	return availableThemes.map((name) => ({
-		value: name,
-		label: `${name === currentTheme ? "✓ " : "  "}${name}`,
-		...(name === SYSTEM_THEME_NAME ? { description: "Theme created from your terminal's colors" } : {}),
-	}));
+	return availableThemes.map((name) => {
+		const description = THEME_DESCRIPTIONS[name];
+		return {
+			value: name,
+			label: `${name === currentTheme ? "✓ " : "  "}${name}`,
+			...(description ? { description } : {}),
+		};
+	});
 }
 
 const AUTOMATIC_THEME_VALUE = "/";

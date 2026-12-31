@@ -5,7 +5,7 @@ import { randomUUID } from "crypto";
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from "fs";
 import { dirname, join } from "path";
 import lockfile from "proper-lockfile";
-import { CONFIG_DIR_NAME, getAgentDir } from "../config.ts";
+import { APP_NAME, CONFIG_DIR_NAME, getAgentDir } from "../config.ts";
 import { normalizePath, resolvePath } from "../utils/paths.ts";
 import { stripBom } from "../utils/text.ts";
 import { DEFAULT_HTTP_IDLE_TIMEOUT_MS, parseHttpIdleTimeoutMs } from "./http-dispatcher.ts";
@@ -380,7 +380,7 @@ export class SettingsManager {
 			return {};
 		}
 		const settings = JSON.parse(stripBom(content));
-		return SettingsManager.migrateSettings(settings);
+		return SettingsManager.migrateSettings(settings, scope);
 	}
 
 	private static tryLoadFromStorage(
@@ -396,7 +396,7 @@ export class SettingsManager {
 	}
 
 	/** Migrate old settings format to new format */
-	private static migrateSettings(settings: Record<string, unknown>): Settings {
+	private static migrateSettings(settings: Record<string, unknown>, scope: SettingsScope = "global"): Settings {
 		// Migrate queueMode -> steeringMode
 		if ("queueMode" in settings && !("steeringMode" in settings)) {
 			settings.steeringMode = settings.queueMode;
@@ -466,6 +466,29 @@ export class SettingsManager {
 				};
 			}
 			delete retrySettings.maxDelayMs;
+		}
+
+		// Migrate legacy PorkiPi v0.1.x "porkicoder" default theme so updated installs start on the new default scheme.
+		if (APP_NAME === "porkipi" && typeof settings.theme === "string") {
+			if (settings.theme === "porkicoder") {
+				if (scope === "global") {
+					// Delete on global scope so shared ~/.pi/agent/settings.json stays clean for stock pi.
+					delete settings.theme;
+				} else {
+					// Preserve explicit project overrides over global user settings.
+					settings.theme = "porkipi";
+				}
+			} else if (settings.theme.includes("/")) {
+				const parts = settings.theme.split("/");
+				if (
+					parts.length === 2 &&
+					parts[0].trim() &&
+					parts[1].trim() &&
+					(parts[0].trim() === "porkicoder" || parts[1].trim() === "porkicoder")
+				) {
+					settings.theme = parts.map((part) => (part.trim() === "porkicoder" ? "porkipi" : part.trim())).join("/");
+				}
+			}
 		}
 
 		return settings as Settings;
@@ -619,7 +642,7 @@ export class SettingsManager {
 	): void {
 		this.storage.withLock(scope, (current) => {
 			const currentFileSettings = current
-				? SettingsManager.migrateSettings(JSON.parse(stripBom(current)) as Record<string, unknown>)
+				? SettingsManager.migrateSettings(JSON.parse(stripBom(current)) as Record<string, unknown>, scope)
 				: {};
 			const mergedSettings: Settings = { ...currentFileSettings };
 			for (const field of modifiedFields) {

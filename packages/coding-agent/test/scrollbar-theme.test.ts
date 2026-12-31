@@ -75,4 +75,20 @@ describe("fullscreen theme colors", () => {
 		expect(loadedTheme.getBgAnsi("searchMatchBg")).toBe("\x1b[48;2;17;34;51m");
 		expect(loadedTheme.getFgAnsi("searchMatchText")).toBe("\x1b[38;2;34;51;68m");
 	});
+
+	it("defaults mdCodeBg to terminal default when omitted and applies it when configured", () => {
+		const withoutCodeBg = loadDarkTheme();
+		withoutCodeBg.name = "without-code-bg-theme";
+		delete withoutCodeBg.colors.mdCodeBg;
+		const defaultLoaded = loadThemeFromPath(writeTheme(withoutCodeBg), "truecolor");
+		expect(defaultLoaded.hasBgColor("mdCodeBg")).toBe(false);
+		expect(defaultLoaded.getBgAnsi("mdCodeBg")).toBe("\x1b[49m");
+
+		const withCodeBg = loadDarkTheme();
+		withCodeBg.name = "with-code-bg-theme";
+		withCodeBg.colors.mdCodeBg = "#303034";
+		const pillLoaded = loadThemeFromPath(writeTheme(withCodeBg), "truecolor");
+		expect(pillLoaded.hasBgColor("mdCodeBg")).toBe(true);
+		expect(pillLoaded.getBgAnsi("mdCodeBg")).toBe("\x1b[48;2;48;48;52m");
+	});
 });

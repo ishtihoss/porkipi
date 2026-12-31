@@ -1,6 +1,6 @@
 {
 	"$schema": "https://pi.dev/schemas/theme.schema.json",
-	"name": "porkicoder",
+	"name": "matrix",
 	"appearance": "dark",
 	"vars": {
 		"bg": "#05080b",

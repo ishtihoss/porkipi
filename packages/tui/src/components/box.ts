@@ -6,7 +6,7 @@ import {
 	type TuiMouseDispatchResult,
 	type TuiMouseEvent,
 } from "../tui.ts";
-import { flattenLines, visibleWidth } from "../utils.ts";
+import { applyBackgroundToPaddedLine, flattenLines, visibleWidth } from "../utils.ts";
 
 type RenderCache = {
 	childLines: readonly string[];
@@ -143,7 +143,7 @@ export class Box implements Component {
 		const visLen = visibleWidth(line);
 		const padNeeded = Math.max(0, width - visLen);
 		const padded = line + " ".repeat(padNeeded);
-		// Already padded to width, so apply the background directly instead of measuring the line again.
-		return this.bgFn ? this.bgFn(padded) : padded;
+		// Already padded to width, so apply the background directly (restoring outer bg after any inner resets) without measuring the line again.
+		return this.bgFn ? applyBackgroundToPaddedLine(padded, this.bgFn) : padded;
 	}
 }

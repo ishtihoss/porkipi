@@ -73,6 +73,7 @@ const TOKEN_FAMILIES: Record<ThemeToken, FamilyName> = {
 	toolPendingBg: "neutral",
 	toolSuccessBg: "green",
 	toolErrorBg: "red",
+	mdCodeBg: "neutral",
 
 	text: "neutral",
 	userMessageText: "neutral",
@@ -643,7 +644,7 @@ function indexedColors(saturation: number, appearance: ThemeAppearance | undefin
 	const colors = {} as Record<ThemeToken, string | number>;
 	const dim: ThemeColor[] = [];
 	for (const [token, familyName] of Object.entries(TOKEN_FAMILIES) as [ThemeToken, FamilyName][]) {
-		if (PANELS.includes(token as ThemeBg)) {
+		if (token === "mdCodeBg" || PANELS.includes(token as ThemeBg)) {
 			colors[token] = "";
 			continue;
 		}

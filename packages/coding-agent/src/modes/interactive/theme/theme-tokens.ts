@@ -2,6 +2,7 @@ export interface ThemeTokenDescriptor {
 	slot: "foreground" | "background";
 	description: string;
 	fallback?: string;
+	defaultValue?: string;
 }
 
 export type ThemeTokenDescriptors = Readonly<Record<string, ThemeTokenDescriptor>>;
@@ -68,6 +69,11 @@ export const THEME_TOKENS = defineThemeTokens({
 	mdLink: { slot: "foreground", description: "Markdown link text" },
 	mdLinkUrl: { slot: "foreground", description: "Markdown link URL" },
 	mdCode: { slot: "foreground", description: "Markdown inline code" },
+	mdCodeBg: {
+		slot: "background",
+		description: "Markdown inline code background (terminal default when omitted)",
+		defaultValue: "",
+	},
 	mdCodeBlock: { slot: "foreground", description: "Markdown code block content" },
 	mdCodeBlockBorder: { slot: "foreground", description: "Markdown code block fences" },
 	mdQuote: { slot: "foreground", description: "Markdown blockquote text" },
@@ -107,7 +113,7 @@ export type ThemeColor = {
 export type ThemeBg = Exclude<ThemeToken, ThemeColor>;
 
 type OptionalToken = {
-	[K in ThemeToken]: (typeof THEME_TOKENS)[K] extends { fallback: string } ? K : never;
+	[K in ThemeToken]: (typeof THEME_TOKENS)[K] extends { fallback: string } | { defaultValue: string } ? K : never;
 }[ThemeToken];
 
 type RequiredToken = Exclude<ThemeToken, OptionalToken>;

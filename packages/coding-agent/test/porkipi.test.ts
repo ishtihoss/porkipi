@@ -1,10 +1,12 @@
 import { execFileSync } from "node:child_process";
-import { existsSync, mkdtempSync, readFileSync, rmSync, statSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { describe, expect, it } from "vitest";
+import { colorToHex, type TUI } from "@earendil-works/pi-tui";
+import { describe, expect, it, vi } from "vitest";
 import { APP_NAME, APP_TITLE, CONFIG_DIR_NAME } from "../src/config.ts";
 import { KEYBINDINGS, KeybindingsManager } from "../src/core/keybindings.ts";
+import { SettingsManager } from "../src/core/settings-manager.ts";
 import { BUILTIN_SLASH_COMMANDS } from "../src/core/slash-commands.ts";
 import {
 	appendWorklogEntry,
@@ -65,14 +67,23 @@ import {
 	wrapWorklogText,
 } from "../src/extensions/porkipi/helpers.ts";
 import { formatBytesCompact, toCompactTurnTelemetry, WorklogStore } from "../src/extensions/porkipi/worklog-store.ts";
+import { piLogoLines, piWordmark } from "../src/modes/interactive/components/pi-logo.ts";
 import {
 	DEFAULT_THEME_NAME,
 	getAvailableThemes,
+	getMarkdownTheme,
 	getThemeByName,
 	initTheme,
+	MATRIX_THEME_NAME,
+	normalizeThemeSetting,
 	PORKICODER_THEME_NAME,
+	PORKIPI_THEME_NAME,
+	resolveThemeSetting,
+	setTheme,
 	theme,
 } from "../src/modes/interactive/theme/theme.ts";
+import { InteractiveThemeController } from "../src/modes/interactive/theme/theme-controller.ts";
+import { validateThemeJson } from "../src/modes/interactive/theme/theme-schema.ts";
 import { checkForNewPiVersion } from "../src/utils/version-check.ts";
 
 describe("PorkiPi fork identity, theme, and force-push keybinding", () => {
@@ -86,15 +97,131 @@ describe("PorkiPi fork identity, theme, and force-push keybinding", () => {
 		expect(await checkForNewPiVersion("1.12.0")).toBeUndefined();
 	});
 
-	it("ships the PorkiCoder Matrix theme as the built-in default", () => {
-		expect(DEFAULT_THEME_NAME).toBe(PORKICODER_THEME_NAME);
-		expect(getAvailableThemes()).toContain("porkicoder");
-		const porkiTheme = getThemeByName("porkicoder");
-		expect(porkiTheme).toBeDefined();
-		expect(porkiTheme?.name).toBe("porkicoder");
-		expect(porkiTheme?.appearance).toBe("dark");
-		initTheme();
-		expect(theme.name).toBe("porkicoder");
+	it("ships the obsidian/periwinkle porkipi theme as default while keeping matrix selectable", () => {
+		expect(DEFAULT_THEME_NAME).toBe(PORKIPI_THEME_NAME);
+		const available = getAvailableThemes();
+		expect(available[0]).toBe(PORKIPI_THEME_NAME);
+		expect(available[1]).toBe(MATRIX_THEME_NAME);
+
+		const defaultTheme = getThemeByName(PORKIPI_THEME_NAME);
+		expect(defaultTheme).toBeDefined();
+		expect(defaultTheme?.name).toBe(PORKIPI_THEME_NAME);
+		expect(defaultTheme?.appearance).toBe("dark");
+		expect(colorToHex(defaultTheme!.colors.accent)).toBe("#a8bceb");
+		expect(colorToHex(defaultTheme!.colors.success)).toBe("#8ef0a8");
+		expect(colorToHex(defaultTheme!.colors.warning)).toBe("#f4cb72");
+		expect(colorToHex(defaultTheme!.colors.mdCode)).toBe("#a8bceb");
+		expect(defaultTheme!.hasBgColor("mdCodeBg")).toBe(true);
+		expect(colorToHex(defaultTheme!.colors.mdCodeBg)).toBe("#303034");
+
+		const matrixTheme = getThemeByName(MATRIX_THEME_NAME);
+		expect(matrixTheme).toBeDefined();
+		expect(matrixTheme?.name).toBe(MATRIX_THEME_NAME);
+		expect(matrixTheme?.appearance).toBe("dark");
+		expect(colorToHex(matrixTheme!.colors.accent)).toBe("#00ff41");
+		expect(matrixTheme!.hasBgColor("mdCodeBg")).toBe(false);
+
+		// Both built-in theme JSON files conform strictly to theme.schema.json
+		for (const file of ["porkipi.json", "matrix.json"] as const) {
+			const json = JSON.parse(
+				readFileSync(new URL(`../src/modes/interactive/theme/${file}`, import.meta.url), "utf-8"),
+			);
+			expect(() => validateThemeJson(file, json)).not.toThrow();
+		}
+
+		try {
+			initTheme();
+			expect(theme.name).toBe(PORKIPI_THEME_NAME);
+			const defaultCodePill = getMarkdownTheme().code("shape_1024");
+			expect(defaultCodePill).toContain("\x1b[48;");
+			expect(defaultCodePill).toContain("\x1b[49m");
+			const defaultLogo = piLogoLines().join("\n");
+			const defaultWordmark = piWordmark();
+
+			expect(setTheme(MATRIX_THEME_NAME)).toEqual({ success: true });
+			expect(theme.name).toBe(MATRIX_THEME_NAME);
+			expect(getMarkdownTheme().code("shape_1024")).not.toContain("\x1b[48;");
+			expect(piLogoLines().join("\n")).not.toBe(defaultLogo);
+			expect(piWordmark()).not.toBe(defaultWordmark);
+		} finally {
+			// Restore default theme for subsequent tests in the shared worker
+			initTheme();
+		}
+	});
+
+	it("migrates legacy v0.1.x porkicoder settings to the new default theme on upgrade", () => {
+		const legacySingle = SettingsManager.inMemory({ theme: PORKICODER_THEME_NAME });
+		expect(legacySingle.getThemeSetting()).toBeUndefined();
+		expect(resolveThemeSetting(legacySingle.getThemeSetting(), "dark") ?? DEFAULT_THEME_NAME).toBe(
+			PORKIPI_THEME_NAME,
+		);
+
+		const legacyAuto = SettingsManager.inMemory({ theme: `light/${PORKICODER_THEME_NAME}` });
+		expect(legacyAuto.getThemeSetting()).toBe(`light/${PORKIPI_THEME_NAME}`);
+		expect(resolveThemeSetting(legacyAuto.getThemeSetting(), "dark")).toBe(PORKIPI_THEME_NAME);
+		expect(resolveThemeSetting(legacyAuto.getThemeSetting(), "light")).toBe("light");
+
+		// Malformed slash values are not rewritten into valid-looking prefixes
+		expect(normalizeThemeSetting(`${PORKICODER_THEME_NAME}/`)).toBe(`${PORKICODER_THEME_NAME}/`);
+		expect(SettingsManager.inMemory({ theme: `${PORKICODER_THEME_NAME}/` }).getThemeSetting()).toBe(
+			`${PORKICODER_THEME_NAME}/`,
+		);
+
+		// Project-level "porkicoder" preserves its override over a global theme
+		const tempRoot = mkdtempSync(join(tmpdir(), "porkipi-theme-migrate-"));
+		try {
+			const agentDir = join(tempRoot, "agent");
+			const projectDir = join(tempRoot, "project");
+			mkdirSync(agentDir, { recursive: true });
+			mkdirSync(join(projectDir, CONFIG_DIR_NAME), { recursive: true });
+			writeFileSync(join(agentDir, "settings.json"), JSON.stringify({ theme: "dark" }));
+			writeFileSync(
+				join(projectDir, CONFIG_DIR_NAME, "settings.json"),
+				JSON.stringify({ theme: PORKICODER_THEME_NAME }),
+			);
+			const layered = SettingsManager.create(projectDir, agentDir, { projectTrusted: true });
+			expect(layered.getThemeSetting()).toBe(PORKIPI_THEME_NAME);
+		} finally {
+			rmSync(tempRoot, { recursive: true, force: true });
+		}
+
+		// InteractiveThemeController normalizes --use-theme / extension calls with legacy "porkicoder"
+		const ui = {
+			invalidate: vi.fn(),
+			requestRender: vi.fn(),
+			setTerminalColorSchemeNotifications: vi.fn(),
+			onTerminalColorSchemeChange: vi.fn(() => () => {}),
+			queryTerminalColors: vi.fn(async () => ({})),
+		} as unknown as TUI;
+		try {
+			const singleController = new InteractiveThemeController(ui, {
+				getSettingsManager: () => SettingsManager.inMemory(),
+				showError: vi.fn(),
+				onChanged: vi.fn(),
+				initialThemeSetting: PORKICODER_THEME_NAME,
+			});
+			expect(singleController.getThemeSelection()).toBe(PORKIPI_THEME_NAME);
+			expect(theme.name).toBe(PORKIPI_THEME_NAME);
+
+			const pairController = new InteractiveThemeController(ui, {
+				getSettingsManager: () => SettingsManager.inMemory(),
+				showError: vi.fn(),
+				onChanged: vi.fn(),
+				initialThemeSetting: `light/${PORKICODER_THEME_NAME}`,
+			});
+			expect(pairController.getThemeSelection()).toBe(`light/${PORKIPI_THEME_NAME}`);
+		} finally {
+			initTheme();
+		}
+
+		// Direct references also resolve cleanly
+		expect(resolveThemeSetting(PORKICODER_THEME_NAME, "dark")).toBe(PORKIPI_THEME_NAME);
+		expect(getThemeByName(PORKICODER_THEME_NAME)?.name).toBe(PORKIPI_THEME_NAME);
+
+		// Explicit matrix selection is preserved across reloads
+		const matrixChoice = SettingsManager.inMemory({ theme: MATRIX_THEME_NAME });
+		expect(matrixChoice.getThemeSetting()).toBe(MATRIX_THEME_NAME);
+		expect(resolveThemeSetting(matrixChoice.getThemeSetting(), "dark")).toBe(MATRIX_THEME_NAME);
 	});
 
 	it("registers native Option+M / Alt+M force-push keybinding", () => {

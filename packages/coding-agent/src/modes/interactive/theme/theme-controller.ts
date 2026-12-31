@@ -5,6 +5,7 @@ import {
 	getTerminalTheme,
 	initTheme,
 	markTerminalColorsPending,
+	normalizeThemeSetting,
 	parseAutoThemeSetting,
 	resolveThemeSetting,
 	SYSTEM_THEME_NAME,
@@ -83,7 +84,8 @@ export class InteractiveThemeController {
 		this.getSettingsManager = options.getSettingsManager;
 		this.showError = options.showError;
 		this.onChanged = options.onChanged;
-		this.currentThemeSetting = options.initialThemeSetting;
+		this.currentThemeSetting =
+			options.initialThemeSetting !== undefined ? normalizeThemeSetting(options.initialThemeSetting) : undefined;
 		this.activeThemeName = this.resolveThemeName();
 		// The system theme starts in grayscale; color follows once the terminal reports its colors.
 		markTerminalColorsPending();
@@ -123,16 +125,17 @@ export class InteractiveThemeController {
 	}
 
 	setThemeName(themeName: string, showError = false): ThemeResult {
-		this.setAutoSync(themeName === SYSTEM_THEME_NAME);
-		const result = this.applyThemeName(themeName, showError);
+		const normalized = normalizeThemeSetting(themeName);
+		this.setAutoSync(normalized === SYSTEM_THEME_NAME);
+		const result = this.applyThemeName(normalized, showError);
 		if (result.success) {
-			this.currentThemeSetting = themeName;
+			this.currentThemeSetting = normalized;
 		}
 		return result;
 	}
 
 	setThemeSetting(themeSetting: string): void {
-		this.currentThemeSetting = themeSetting;
+		this.currentThemeSetting = normalizeThemeSetting(themeSetting);
 		this.applyFromSettings();
 	}
 
@@ -171,14 +174,15 @@ export class InteractiveThemeController {
 		return this.currentThemeSetting ?? this.getSettingsManager().getThemeSetting();
 	}
 
-	/** The theme for the current setting and terminal appearance. Without a setting, porkipi uses the PorkiCoder Matrix theme. */
+	/** The theme for the current setting and terminal appearance. Without a setting, porkipi uses the default porkipi theme. */
 	private resolveThemeName(): string {
 		return resolveThemeSetting(this.getThemeSetting(), getTerminalTheme()) ?? DEFAULT_THEME_NAME;
 	}
 
 	private applyThemeName(themeName: string, showError = false): ThemeResult {
-		const result = setTheme(themeName, true);
-		this.activeThemeName = result.success ? themeName : SYSTEM_THEME_NAME;
+		const normalized = normalizeThemeSetting(themeName);
+		const result = setTheme(normalized, true);
+		this.activeThemeName = result.success ? normalized : SYSTEM_THEME_NAME;
 		this.notifyChanged();
 		if (!result.success && showError) {
 			this.showError(`Failed to load theme "${themeName}": ${result.error}\nFell back to the system theme.`);

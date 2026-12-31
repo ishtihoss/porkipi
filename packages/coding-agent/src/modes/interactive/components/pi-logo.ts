@@ -1,21 +1,19 @@
-import { backgroundAnsi, foregroundAnsi, isAppleTerminalSession, rgbColor } from "@earendil-works/pi-tui";
+import { backgroundAnsi, type Color, foregroundAnsi, isAppleTerminalSession } from "@earendil-works/pi-tui";
 import { theme } from "../theme/theme.ts";
 
-// PorkiCoder 3 Matrix palette: #00ff41 signature green, #8dffb3 phosphor mint, #00a32a deep emerald
-const MATRIX = rgbColor(0, 255, 65);
-const MINT = rgbColor(141, 255, 179);
-const DEEP = rgbColor(0, 163, 42);
 const RESET = "\x1b[0m";
 
 /**
- * The PorkiPi Matrix emblem: 4 cells wide and 2 lines tall in PorkiCoder's signature
- * #00ff41 / #8dffb3 / #00a32a hardware palette.
+ * The PorkiPi emblem: 4 cells wide and 2 lines tall, colored from the active theme
+ * (periwinkle/mint/slate in the default porkipi theme, #00ff41 / #8dffb3 / #00a32a in matrix).
  */
 export function piLogoLines(): [string, string] {
 	const mode = theme.getColorMode();
-	const fg = (color: typeof MATRIX) => foregroundAnsi(color, mode);
-	const top = `${fg(MATRIX)}${backgroundAnsi(DEEP, mode)}▀${RESET}${fg(MATRIX)}▀█${RESET} `;
-	const bottom = `${fg(DEEP)}█▀${RESET} ${fg(MINT)}█${RESET}`;
+	const { accent, success, thinkingXhigh, border } = theme.colors;
+	const secondary = theme.name === "matrix" ? thinkingXhigh : success;
+	const fg = (color: Color) => foregroundAnsi(color, mode);
+	const top = `${fg(accent)}${backgroundAnsi(border, mode)}▀${RESET}${fg(accent)}▀█${RESET} `;
+	const bottom = `${fg(border)}█▀${RESET} ${fg(secondary)}█${RESET}`;
 	return [top, bottom];
 }
 
@@ -27,8 +25,10 @@ export function supportsPiLogo(): boolean {
 	return !isAppleTerminalSession();
 }
 
-/** Text fallback for the logo: "PORKIPI" in PorkiCoder's Matrix emerald and phosphor mint. */
+/** Text fallback for the logo: "PORKIPI" styled with the active theme accent colors. */
 export function piWordmark(): string {
 	const mode = theme.getColorMode();
-	return `${foregroundAnsi(MATRIX, mode)}PORKI${RESET}${foregroundAnsi(MINT, mode)}PI${RESET}`;
+	const { accent, success, thinkingXhigh } = theme.colors;
+	const secondary = theme.name === "matrix" ? thinkingXhigh : success;
+	return `${foregroundAnsi(accent, mode)}PORKI${RESET}${foregroundAnsi(secondary, mode)}PI${RESET}`;
 }

@@ -3,7 +3,14 @@ import markedCjkFriendly from "marked-cjk-friendly";
 import { renderLatex } from "../latex.ts";
 import { getCapabilities, hyperlink, isImageLine } from "../terminal-image.ts";
 import type { Component } from "../tui.ts";
-import { applyBackgroundToLine, cjkPunctuationRegex, flattenLines, visibleWidth, wrapTextWithAnsi } from "../utils.ts";
+import {
+	applyBackgroundToLine,
+	cjkPunctuationRegex,
+	flattenLines,
+	getActiveBackgroundAnsi,
+	visibleWidth,
+	wrapTextWithAnsi,
+} from "../utils.ts";
 
 const STRICT_STRIKETHROUGH_REGEX = /^(~~)(?=[^\s~])((?:\\.|[^\\])*?(?:\\.|[^\s~\\]))\1(?=[^~]|$)/;
 
@@ -564,7 +571,12 @@ export class Markdown implements Component {
 				continue;
 			}
 			for (const wrappedLine of wrapTextWithAnsi(line, contentWidth)) {
-				const lineWithMargins = leftMargin + wrappedLine + rightMargin;
+				// Close any active inline background (e.g. wrapped inline code pills) before right padding
+				const closedLine =
+					wrappedLine.includes("\x1b[") && getActiveBackgroundAnsi(wrappedLine)
+						? `${wrappedLine}\x1b[49m`
+						: wrappedLine;
+				const lineWithMargins = leftMargin + closedLine + rightMargin;
 				if (bgFn) {
 					lines.push(applyBackgroundToLine(lineWithMargins, width, bgFn));
 				} else {
@@ -1083,9 +1095,10 @@ export class Markdown implements Component {
 	private wrapCellText(text: string, maxWidth: number, stylePrefix = ""): string[] {
 		const lines = wrapTextWithAnsi(text, Math.max(1, maxWidth));
 		return lines.map((line, index) => {
-			// Reset text styles after each non-final fragment, then restore the surrounding style before padding and borders.
-			const styleReset = index < lines.length - 1 ? "\x1b[22;23;24;25;27;28;29;39m" : "";
-			return `${line}${styleReset}${stylePrefix}`;
+			// Reset text styles after each non-final fragment (plus active inline bg separately so outer bg restoration matches \x1b[49m), then restore the surrounding style before padding and borders.
+			if (index >= lines.length - 1) return `${line}${stylePrefix}`;
+			const bgReset = line.includes("\x1b[") && getActiveBackgroundAnsi(line) ? "\x1b[49m" : "";
+			return `${line}\x1b[22;23;24;25;27;28;29;39m${bgReset}${stylePrefix}`;
 		});
 	}
 

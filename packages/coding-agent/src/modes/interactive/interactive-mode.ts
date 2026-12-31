@@ -207,13 +207,14 @@ import { ProgramResumeReporter } from "./program-resume-reporter.ts";
 import { type BlockedStatus, dialogBlockedStatus, ProgramStatusReporter } from "./program-status-reporter.ts";
 import { shareSession } from "./session-share.ts";
 import {
+	DEFAULT_THEME_NAME,
 	getAvailableThemes,
 	getAvailableThemesWithPaths,
 	getEditorTheme,
 	getMarkdownTheme,
 	getThemeByName,
+	MATRIX_THEME_NAME,
 	onThemeChange,
-	SYSTEM_THEME_NAME,
 	setRegisteredThemes,
 	stopThemeWatcher,
 	Theme,
@@ -1185,12 +1186,12 @@ export class InteractiveMode {
 		// Add header with keybindings from config (unless silenced)
 		if (this.shouldShowStartupHeader()) {
 			const showDetails = this.shouldShowStartupDetails();
-			const brandTitle =
+			const brandTitle = () =>
 				theme.bold(theme.fg("accent", "PORKIPI")) +
 				theme.fg("borderMuted", " // ") +
 				theme.fg("mdLink", `v${this.version}`) +
-				theme.fg("dim", " · MATRIX LOCAL HARNESS");
-			const withHeader = (hints: string) => `${brandTitle}\n${hints}`;
+				theme.fg("dim", theme.name === MATRIX_THEME_NAME ? " · MATRIX LOCAL HARNESS" : " · LOCAL LLM HARNESS");
+			const withHeader = (hints: string) => `${brandTitle()}\n${hints}`;
 
 			// Build startup instructions using keybinding hint helpers
 			const hint = (keybinding: AppKeybinding, description: string) => keyHint(keybinding, description);
@@ -5425,7 +5426,7 @@ export class InteractiveMode {
 					thinkingLevel: this.settingsManager.getDefaultThinkingLevel() ?? DEFAULT_THINKING_LEVEL,
 					availableThinkingLevels: [...THINKING_LEVEL_OPTIONS],
 					modelThinkingLevels: this.settingsManager.getAllModelThinkingLevels(),
-					currentTheme: this.themeController.getThemeSelection() || SYSTEM_THEME_NAME,
+					currentTheme: this.themeController.getThemeSelection() || DEFAULT_THEME_NAME,
 					terminalTheme: this.themeController.getTerminalTheme(),
 					availableThemes: getAvailableThemes(),
 					hideThinkingBlock: this.hideThinkingBlock,
@@ -7461,7 +7462,7 @@ export class InteractiveMode {
 | \`/model\` (\`/models\`) | Select or switch model |
 | \`/effort\` (\`/thinking\`) | Select or set reasoning effort (\`off\`, \`low\`, \`med\`, \`high\`, \`xhigh\`) |
 | \`@low\` / \`@med\` / \`@high\` / \`@xhigh\` | Override reasoning effort for a single turn |
-| \`/porkipi\` | Configure Matrix HUD, learning trace, ticker, watchdog, and tool trim |
+| \`/porkipi\` | Configure PorkiPi HUD, learning trace, ticker, watchdog, and tool trim |
 | \`/explain\` (\`/xray\`, \`/learn\`) | Interactive LLM X-Ray: explains your live KV cache, prefill, decode & DFlash metrics |
 | \`/worklog\` (\`/timeline\`) | Chronological timestamped feed of every live LLM phase, GPU metric & micro-lesson |
 | \`/prune\` | Inspect context token weight per turn and rewind cleanly |

@@ -5,10 +5,12 @@ import { runInNewContext } from "node:vm";
 import type { Terminal as XtermTerminalType } from "@xterm/headless";
 import { Chalk } from "chalk";
 import { Lexer, type Token } from "marked";
+import { Box } from "../src/components/box.ts";
 import { Markdown, type MarkdownTheme } from "../src/components/markdown.ts";
 import { resetCapabilitiesCache, setCapabilities } from "../src/terminal-image.ts";
 import type { Component, TUI } from "../src/tui.ts";
 import { TuiMainScreen } from "../src/tui-main-screen.ts";
+import { applyBackgroundToLine } from "../src/utils.ts";
 import { defaultMarkdownTheme } from "./test-themes.ts";
 import { VirtualTerminal } from "./virtual-terminal.ts";
 
@@ -2234,6 +2236,81 @@ bar`,
 			const complete = new Markdown("```ts\nconst x = 1;\n```", 0, 0, defaultMarkdownTheme);
 
 			assert.strictEqual(partial.render(80).length, complete.render(80).length);
+		});
+	});
+
+	describe("Inline code background pills", () => {
+		const pillBg = "\x1b[48;2;48;48;52m";
+		const outerBg = "\x1b[48;2;24;26;34m";
+		const pillTheme = {
+			...defaultMarkdownTheme,
+			code: (text: string) => `${pillBg}\x1b[38;2;168;188;235m${text}\x1b[39m\x1b[49m`,
+		};
+
+		it("closes inline code background before trailing padding when wrapping across lines", () => {
+			const markdown = new Markdown("Check `123 MB` now", 1, 0, pillTheme);
+			const lines = markdown.render(12);
+
+			assert.strictEqual(lines.length, 2);
+			// First wrapped line ends mid-codespan ("Check 123") and must reset bg before right margin/padding.
+			assert.ok(lines[0].includes("48;2;48;48;52"));
+			assert.ok(
+				lines[0].includes("\x1b[49m "),
+				`Expected bg reset before right padding in ${JSON.stringify(lines[0])}`,
+			);
+			// Second wrapped line reopens pill bg (combined with fg SGR) on "MB" and closes it before " now".
+			assert.ok(lines[1].includes("48;2;48;48;52"));
+			assert.ok(lines[1].includes("\x1b[49m now"));
+		});
+
+		it("restores outer defaultTextStyle background after inline code pills including across wraps", () => {
+			const single = new Markdown("Run `shape_1024` next", 1, 0, pillTheme, {
+				bgColor: (text: string) => `${outerBg}${text}\x1b[49m`,
+			}).render(30);
+
+			assert.strictEqual(single.length, 1);
+			assert.ok(single[0].startsWith(outerBg));
+			assert.ok(single[0].includes(`${pillBg}\x1b[38;2;168;188;235mshape_1024\x1b[39m${outerBg} next`));
+			assert.ok(single[0].endsWith("\x1b[49m"));
+
+			const wrapped = new Markdown("Check `123 MB` now", 1, 0, pillTheme, {
+				bgColor: (text: string) => `${outerBg}${text}\x1b[49m`,
+			}).render(12);
+
+			assert.strictEqual(wrapped.length, 2);
+			// Right padding on wrapped line 1 gets outerBg restored after the closed pill bg.
+			assert.ok(wrapped[0].startsWith(outerBg));
+			assert.ok(wrapped[0].includes(`123${outerBg} `));
+			assert.ok(wrapped[0].endsWith("\x1b[49m"));
+			// Line 2 reopens pill bg on "MB" and restores outerBg for " now".
+			assert.ok(wrapped[1].startsWith(outerBg));
+			assert.ok(wrapped[1].includes("48;2;48;48;52"));
+			assert.ok(wrapped[1].includes(`${outerBg} now`));
+			assert.ok(wrapped[1].endsWith("\x1b[49m"));
+		});
+
+		it("preserves Box background around Markdown inline code pills and resets", () => {
+			const box = new Box(1, 0, (text: string) => `${outerBg}${text}\x1b[49m`);
+			box.addChild(new Markdown("Open `src/foo.ts` now", 0, 0, pillTheme));
+			const lines = box.render(30);
+
+			assert.strictEqual(lines.length, 1);
+			assert.ok(lines[0].startsWith(outerBg));
+			assert.ok(lines[0].includes(`${pillBg}\x1b[38;2;168;188;235msrc/foo.ts\x1b[39m${outerBg} now`));
+			assert.ok(lines[0].endsWith("\x1b[49m"));
+		});
+
+		it("restores outer background after full/combined SGR resets without misreading RGB parameter 49", () => {
+			const bgFn = (text: string) => `${outerBg}${text}\x1b[49m`;
+			const withFullReset = applyBackgroundToLine("\x1b[1mhi\x1b[0m there", 12, bgFn);
+			assert.ok(withFullReset.includes(`\x1b[0m${outerBg} there`));
+
+			const withCombined = applyBackgroundToLine("\x1b[39;49mthere", 10, bgFn);
+			assert.ok(withCombined.includes(`\x1b[39;49m${outerBg}there`));
+
+			// RGB channel 49 inside 38;2;49;49;49m must not trigger background restoration
+			const withRgb49 = applyBackgroundToLine("\x1b[38;2;49;49;49mtext\x1b[39m", 10, bgFn);
+			assert.strictEqual(withRgb49.split(outerBg).length - 1, 1);
 		});
 	});
 });

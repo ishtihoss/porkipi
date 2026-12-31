@@ -2,7 +2,7 @@
 
 # PORKIPI
 
-**A local-first, glass-box terminal coding agent built for long-horizon Blackwell workstations: zero compaction freezes, real GPU silicon physics live while you build.**
+**A local-first, glass-box terminal coding agent built to make local models genuinely usable on consumer devices like the Lenovo ThinkStation PGX / DGX Spark (NVIDIA GB10): zero compaction freezes, real GPU silicon physics live while you build.**
 
 [![CI](https://github.com/ishtihoss/porkipi/actions/workflows/ci.yml/badge.svg)](https://github.com/ishtihoss/porkipi/actions/workflows/ci.yml)
 [![CodeQL](https://github.com/ishtihoss/porkipi/actions/workflows/codeql.yml/badge.svg)](https://github.com/ishtihoss/porkipi/actions/workflows/codeql.yml)
@@ -22,6 +22,14 @@
 
 [Philosophy & Vision](#philosophy--vision) · [Zero-Pause Benchmarks](#zero-pause-context-compaction-nvidia-gb10-benchmarks) · [Screenshots](#screenshots--live-llm-x-ray-hud) · [GB10 Quickstart](docs/GB10-QUICKSTART.md) · [Roadmap](#where-we-are-going) · [Commands](#commands--shortcuts) · [Contributing](CONTRIBUTING.md)
 
+<p>
+  <a href="https://www.nvidia.com/en-us/startups/">
+    <img src="docs/assets/nvidia-inception-program-badge-rgb-for-screen.svg" alt="NVIDIA Inception Program" width="160" />
+  </a>
+  <br />
+  <sub>Forge Analytics &amp; Systems Inc. is a member of the NVIDIA Inception program.</sub>
+</p>
+
 </div>
 
 ---
@@ -30,9 +38,11 @@
 
 ### What PorkiPi Is Today
 
-Most AI coding CLIs treat local GPUs like a slow cloud endpoint hidden behind a spinning dot, and they break down once a real engineering session crosses 150k tokens.
+Our core philosophy is simple: **make local models genuinely usable every day on consumer devices like the Lenovo ThinkStation PGX / DGX Spark (NVIDIA GB10), desktop Blackwell GPUs, and Apple Silicon workstations.**
 
-**PorkiPi** (an MIT-licensed fork of [`earendil-works/pi`](https://github.com/earendil-works/pi)) is built on a different thesis: **a single local workstation with unified memory and Blackwell silicon should run long-horizon, 150k-262k-token coding agents with zero compaction freezes, sub-second turn responsiveness, and full glass-box observability into the hardware physics underneath.**
+Most AI coding CLIs treat local GPUs like a slow cloud endpoint hidden behind a spinning dot, turning consumer hardware into a sluggish experiment with multi-minute compaction freezes and cold re-prefill stalls once a real engineering session crosses 100k-150k tokens.
+
+**PorkiPi** (an MIT-licensed fork of [`earendil-works/pi`](https://github.com/earendil-works/pi)) is built on a different thesis: **a single consumer workstation sitting on your desk should run long-horizon, 150k-262k-token coding agents with zero compaction freezes, sub-second turn responsiveness, and full glass-box observability into the hardware physics underneath.**
 
 We co-design the CLI directly with the inference engine and GPU memory hierarchy around two core pillars:
 
@@ -182,6 +192,7 @@ porkipi
 | `@low <prompt>` / `@med <prompt>` | One-turn reasoning effort override (`@off`, `@low`, `@med`, `@high`, `@xhigh`) that auto-restores after the turn. |
 | `Option+M` (`Alt+M`) | Force-push a queued steering message immediately mid-turn. |
 | `/porkipi [stats\|hud\|learn\|ticker\|watchdog\|trim\|compact]` | Configure HUD, learning trace, rolling thinking ticker, loop/stall watchdog, tool-output trimming (with disk spill), and auto-compact threshold (`20-95%`, default `70%`, or `off`). |
+| `/goal [--budget 4h] <objective>` | Start, inspect (`status`), `resume`, `pause`, `complete`, or `stop` long-running autonomous Goal Mode loops with disk checkpoints, `ECONNRESET` survival, subprocess PID/log re-attach, and Option+M force-push resume. |
 | `/exit` (`/quit`, `/q`) | Cleanly exit PorkiPi. |
 
 ---
@@ -206,4 +217,5 @@ PorkiPi is a fork of **[`earendil-works/pi`](https://github.com/earendil-works/p
 
 - **Security:** See [SECURITY.md](SECURITY.md) for threat model and private vulnerability reporting.
 - **Contributing:** See [CONTRIBUTING.md](CONTRIBUTING.md) and [CODE_OF_CONDUCT.md](CODE_OF_CONDUCT.md). Open Compaction Protocol engine adapters (`mlx-lm`, `SGLang`, `vLLM`, `llama.cpp`), new local model profiles, and telemetry improvements are especially welcome.
-- **Organization:** Developed and maintained by **Forge Analytics & Systems Inc.** ([porkicoder.com](https://porkicoder.com) · [ishti.dev](https://ishti.dev) · `ishti@porkicoder.com`).
+- **Organization:** Developed and maintained by **Forge Analytics & Systems Inc.** ([porkicoder.com](https://porkicoder.com) · [ishti.dev](https://ishti.dev) · `ishti@porkicoder.com`). Forge Analytics & Systems Inc. is a member of the [NVIDIA Inception program](https://www.nvidia.com/en-us/startups/).
+- **Trademarks:** NVIDIA, the NVIDIA logo, and NVIDIA Inception are trademarks and/or registered trademarks of NVIDIA Corporation in the U.S. and other countries.

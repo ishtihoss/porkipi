@@ -57,10 +57,9 @@ const RETRYABLE_PROVIDER_ERROR_PATTERN = buildProviderErrorPattern([
 	"^throttling error:",
 	// OpenAI 429 `slow_down` (Codex) and Alibaba Qwen throttle wording (#12240, #2952).
 	"rate increased too quickly",
-	// Status codes must not be part of a longer word or number, e.g. a request id or byte count (#11057).
-	// 520, 524 and 525 are Cloudflare's: an unknown error, a timeout, and a failed TLS
-	// handshake between Cloudflare and the provider's origin, usually while it restarts.
-	"(?<![a-z0-9])(?:429|500|502|503|504|520|524|525)(?![a-z0-9])",
+	// Status codes must not be part of a longer word, identifier, or number, e.g. a request id (`req-502-abc`) or byte count (#11057).
+	// 408/409/425 match SDK retry status parity; 520-530 cover Cloudflare/tunnel/overload origin restarts.
+	"(?<![a-z0-9_-])(?:408|409|425|429|500|502|503|504|507|520|521|522|523|524|525|526|529|530)(?![a-z0-9_-])",
 	// Also matches "The service is temporarily unavailable" (#10965).
 	"service.?(?:is.?)?(?:temporarily.?)?unavailable",
 	// Gateway wording such as "The provider is temporarily unavailable. Retry shortly." (#12227).
@@ -105,10 +104,10 @@ const RETRYABLE_PROVIDER_ERROR_PATTERN = buildProviderErrorPattern([
 	// google-vertex. The reason is often empty (#10996).
 	"request to \\S+ failed, reason:",
 	"getaddrinfo",
-	// Bare Node/undici socket error codes, e.g. "read ECONNRESET", "write EPIPE", or
-	// "connect ETIMEDOUT 1.2.3.4:443" when a transport reports only the code (#12128).
+	// Bare Node/undici/LAN socket & stream error codes, e.g. "read ECONNRESET", "write EPIPE",
+	// "EHOSTUNREACH", "ERR_STREAM_PREMATURE_CLOSE", or "connect ETIMEDOUT 1.2.3.4:443" (#12128).
 	// The codes must not be part of a longer identifier.
-	"(?<![a-z0-9_])(?:ECONNRESET|ECONNABORTED|ECONNREFUSED|ETIMEDOUT|EPIPE|ERR_SOCKET_CLOSED|UND_ERR_SOCKET|UND_ERR_CONNECT_TIMEOUT|UND_ERR_HEADERS_TIMEOUT|UND_ERR_BODY_TIMEOUT|UND_ERR_CLOSED)(?![a-z0-9_])",
+	"(?<![a-z0-9_])(?:ECONNRESET|ECONNABORTED|ECONNREFUSED|ETIMEDOUT|EPIPE|EHOSTUNREACH|ENETUNREACH|ENETDOWN|EHOSTDOWN|EADDRNOTAVAIL|ERR_SOCKET_CLOSED|ERR_STREAM_PREMATURE_CLOSE|ERR_HTTP2_GOAWAY_SESSION|ERR_HTTP2_STREAM_CANCEL|UND_ERR_SOCKET|UND_ERR_CONNECT_TIMEOUT|UND_ERR_HEADERS_TIMEOUT|UND_ERR_BODY_TIMEOUT|UND_ERR_CLOSED)(?![a-z0-9_])",
 	"connection reset by peer",
 	"ENOTFOUND",
 	"EAI_AGAIN",
@@ -116,9 +115,18 @@ const RETRYABLE_PROVIDER_ERROR_PATTERN = buildProviderErrorPattern([
 	"reset before headers",
 	"socket hang up",
 	"socket connection was closed",
-	"timed? out",
-	"timeout",
-	"terminated",
+	"premature close",
+	"web server is down",
+	"origin is unreachable",
+	"\\bgoaway\\b",
+	"\\btimed? out\\b",
+	"\\btime-?out\\b",
+	"\\bterminated\\b",
+	// Mid-stream SSE frame truncation when an upstream server/proxy drops EOF mid-chunk.
+	"malformed (?:server-sent event|newline-delimited) json",
+	"could not parse anthropic sse event",
+	"invalid codex sse json",
+	"malformed sse json",
 
 	// Claude 5.6 and later output that never matched a strict schema. The request is valid and a new
 	// attempt can succeed; Anthropic's adapter also sends the session's preferred strict tools non-strict.
@@ -330,9 +338,21 @@ export async function retryAssistantCall(
  * overflow separately, then apply their own retry budget, backoff, and reporting
  * before restarting the assistant turn.
  */
+const NON_RETRYABLE_CLIENT_4XX_PREFIX_PATTERN =
+	/^\s*(?:[a-z0-9_.-]+\s+api\s+error\s*\(\s*)?(?:HTTP(?:\/\d(?:\.\d)?)?\s+)?(?:400|401|403|404|405|410|413|414|415|422)(?!\d)|"status"\s*:\s*(?:400|401|403|404|405|410|413|414|415|422)\b/i;
+
+const UPSTREAM_GATEWAY_RELAY_HINT_PATTERN =
+	/\b(?:upstream|provider.?returned.?(?:an.?)?error|bad gateway|gateway time-?out|temporarily unavailable|overloaded|rate.?limit)\b/i;
+
 export function isRetryableAssistantError(message: AssistantMessage): boolean {
 	if (message.stopReason !== "error" || !message.errorMessage) return false;
 	const errorMessage = message.errorMessage;
 	if (NON_RETRYABLE_PROVIDER_LIMIT_ERROR_PATTERN.test(errorMessage)) return false;
+	if (
+		NON_RETRYABLE_CLIENT_4XX_PREFIX_PATTERN.test(errorMessage) &&
+		!UPSTREAM_GATEWAY_RELAY_HINT_PATTERN.test(errorMessage)
+	) {
+		return false;
+	}
 	return RETRYABLE_PROVIDER_ERROR_PATTERN.test(errorMessage);
 }

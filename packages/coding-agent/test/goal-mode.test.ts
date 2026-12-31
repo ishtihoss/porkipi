@@ -1,12 +1,21 @@
 import { spawn } from "node:child_process";
-import { existsSync, mkdirSync, mkdtempSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
+import { createServer } from "node:http";
+import type { AddressInfo } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { Agent } from "@earendil-works/pi-agent-core";
-import { type AssistantMessage, createAssistantMessageEventStream, getModel } from "@earendil-works/pi-ai/compat";
+import {
+	type AssistantMessage,
+	createAssistantMessageEventStream,
+	getModel,
+	type Model,
+	streamSimple,
+} from "@earendil-works/pi-ai/compat";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { AgentSession } from "../src/core/agent-session.ts";
 import { AuthStorage } from "../src/core/auth-storage.ts";
+import { extractFileOpsFromMessage, serializeConversation } from "../src/core/compaction/utils.ts";
 import type {
 	ExtensionAPI,
 	ExtensionCommandContext,
@@ -822,5 +831,356 @@ describe("PorkiPi /goal extension end-to-end hardening", () => {
 		const resumed = new GoalStore(join(agentDir, "goals")).load(workspaceDir)!;
 		expect(resumed.status).toBe("active");
 		expect(resumed.maxCycles).toBe(1 + GOAL_DEFAULT_MAX_CYCLES);
+	});
+
+	it("enforces host --verify before <GOAL_COMPLETE>, rejecting failed checks and completing once --verify exits 0", async () => {
+		const flagFile = join(workspaceDir, "tests-green.txt");
+		const harness = makeHarness();
+		await harness.emit("session_start", { reason: "startup" });
+		await harness.commands
+			.get("goal")!
+			.handler(
+				`--verify "test -f ${flagFile} || (echo 'FAIL: missing tests-green.txt' && exit 1)" Ship parser`,
+				harness.ctx,
+			);
+
+		// Cycle 1: model claims <GOAL_COMPLETE> before flagFile exists -> host --verify rejects!
+		await harness.emit("before_agent_start", { systemPrompt: "Base" });
+		await harness.emit("message_end", {
+			message: makeAssistantMessage({
+				content: [{ type: "text", text: "<GOAL_COMPLETE>All tests green</GOAL_COMPLETE>" }],
+			}),
+		});
+		await harness.emit("agent_settled", { aborted: false });
+
+		await vi.waitFor(() => {
+			expect(harness.sentUserMessages.some((m) => m.content.includes("GOAL VERIFICATION FAILED"))).toBe(true);
+		});
+		const afterFail = new GoalStore(join(agentDir, "goals")).load(workspaceDir)!;
+		expect(afterFail.status).toBe("active");
+		expect(afterFail.cycle).toBe(2);
+		expect(harness.sentUserMessages.at(-1)?.content).toContain("FAIL: missing tests-green.txt");
+
+		// Cycle 2: fix lands, model emits <GOAL_COMPLETE>, host --verify exits 0 -> completed!
+		writeFileSync(flagFile, "ok\n");
+		await harness.emit("before_agent_start", { systemPrompt: "Base" });
+		await harness.emit("message_end", {
+			message: makeAssistantMessage({
+				content: [{ type: "text", text: "<GOAL_COMPLETE>Parser verified</GOAL_COMPLETE>" }],
+			}),
+		});
+		await harness.emit("agent_settled", { aborted: false });
+
+		await vi.waitFor(() => {
+			expect(new GoalStore(join(agentDir, "goals")).load(workspaceDir)?.status).toBe("completed");
+		});
+	});
+
+	it("ignores <GOAL_COMPLETE> inside <think>/backticks/code-fences, preserves multi-turn artifacts, captures detached $! PID, and drops transient foreground bash refs", async () => {
+		const harness = makeHarness();
+		await harness.emit("session_start", { reason: "startup" });
+		await harness.commands.get("goal")!.handler("Harden directives and bash tracking", harness.ctx);
+
+		// 1. Multi-turn run: Turn 1 emits <GOAL_ARTIFACT> + <GOAL_NOTE> + foreground bash, Turn 2 quotes <GOAL_COMPLETE> in think/backticks/fence
+		await harness.emit("before_agent_start", { systemPrompt: "Base" });
+		await harness.emit("message_end", {
+			message: makeAssistantMessage({
+				stopReason: "toolUse",
+				content: [
+					{
+						type: "text",
+						text: "<GOAL_ARTIFACT>dist/v1.glb</GOAL_ARTIFACT>\n<GOAL_NOTE>First bake saved</GOAL_NOTE>",
+					},
+				],
+			}),
+		});
+		await harness.emit("tool_execution_start", {
+			toolCallId: "fg-1",
+			toolName: "bash",
+			args: { command: "ls -la" },
+		});
+		await harness.emit("tool_execution_end", {
+			toolCallId: "fg-1",
+			toolName: "bash",
+			result: { content: [{ type: "text", text: "total 0" }] },
+		});
+
+		await harness.emit("message_end", {
+			message: makeAssistantMessage({
+				stopReason: "stop",
+				content: [
+					{
+						type: "text",
+						text: [
+							"<think>Do NOT emit <GOAL_COMPLETE>premature</GOAL_COMPLETE> yet.</think>",
+							"I will wait to output `<GOAL_COMPLETE>inline</GOAL_COMPLETE>` until verified:",
+							"```xml\n<GOAL_COMPLETE>fenced</GOAL_COMPLETE>\n```",
+						].join("\n"),
+					},
+				],
+			}),
+		});
+		await harness.emit("agent_settled", { aborted: false });
+
+		const saved = new GoalStore(join(agentDir, "goals")).load(workspaceDir)!;
+		expect(saved.status).toBe("active");
+		expect(saved.lastVerifiedArtifact).toBe("dist/v1.glb");
+		expect(saved.lastProgressSummary).toBe("First bake saved");
+		// Synchronous `ls -la` transient entry was cleaned up
+		expect(saved.pendingSubprocesses.length).toBe(0);
+
+		// 2. Fast detached `nohup ... & echo $!` captures real spawned child PID from tool_execution_end stdout
+		const detachedChild = spawn(process.execPath, ["-e", "setTimeout(() => process.exit(0), 2000);"], {
+			stdio: "ignore",
+		});
+		try {
+			await harness.emit("tool_execution_start", {
+				toolCallId: "bg-1",
+				toolName: "bash",
+				args: { command: "nohup agy -p 'bake' > logs/agy.log 2>&1 & echo $!" },
+			});
+			await harness.emit("tool_execution_end", {
+				toolCallId: "bg-1",
+				toolName: "bash",
+				result: { content: [{ type: "text", text: `${detachedChild.pid}\n` }] },
+			});
+			const afterDetached = new GoalStore(join(agentDir, "goals")).load(workspaceDir)!;
+			expect(afterDetached.pendingSubprocesses.length).toBe(1);
+			expect(afterDetached.pendingSubprocesses[0].pid).toBe(detachedChild.pid);
+			expect(afterDetached.pendingSubprocesses[0].status).toBe("running");
+		} finally {
+			detachedChild.kill();
+		}
+	});
+
+	it("does not bill overnight paused hours, prevents cross-tab Option+M hijack, pauses on session_tree, and survives /reload", async () => {
+		vi.useFakeTimers();
+		vi.setSystemTime(new Date("2026-12-30T22:00:00Z"));
+		const tab1 = makeHarness({ sessionId: "tab-alpha" });
+		await tab1.emit("session_start", { reason: "startup" });
+		await tab1.commands.get("goal")!.handler("--budget 1h Bake AO maps", tab1.ctx);
+
+		// 15 minutes of active work, then user pauses via session_tree (/prune)
+		vi.setSystemTime(new Date("2026-12-30T22:15:00Z"));
+		await tab1.emit("session_tree", {});
+		const paused = new GoalStore(join(agentDir, "goals")).load(workspaceDir)!;
+		expect(paused.status).toBe("paused");
+
+		// 10 hours pass overnight while paused
+		vi.setSystemTime(new Date("2026-12-31T08:15:00Z"));
+
+		// A fresh `/new` session in another tab pressing Option+M must NOT hijack the paused goal
+		const freshNew = makeHarness({ sessionId: "tab-new" });
+		await freshNew.emit("session_start", { reason: "new" });
+		const newForcePush = (await freshNew.emit("input", {
+			text: "unrelated question",
+			source: "interactive",
+			forcePush: true,
+		})) as { action?: string };
+		expect(newForcePush.action).toBe("continue");
+
+		// Original tab resumes via Option+M force-push -> still has 45m of active budget left (does NOT pause after 1 turn!)
+		const resumePush = (await tab1.emit("input", {
+			text: "switch to 2048px bake",
+			source: "interactive",
+			forcePush: true,
+		})) as { action?: string; text?: string };
+		expect(resumePush.action).toBe("transform");
+		expect(resumePush.text).toContain("GOAL RESUMED VIA FORCE-PUSH");
+
+		vi.setSystemTime(new Date("2026-12-31T08:25:00Z"));
+		await tab1.emit("before_agent_start", { systemPrompt: "Base" });
+		await tab1.emit("message_end", { message: makeAssistantMessage() });
+		await tab1.emit("agent_settled", { aborted: false });
+		expect(new GoalStore(join(agentDir, "goals")).load(workspaceDir)?.status).toBe("active");
+
+		// `/reload` preserves active goal state instead of pausing it
+		await tab1.emit("session_shutdown", { reason: "reload" });
+		await tab1.emit("session_start", { reason: "reload" });
+		expect(new GoalStore(join(agentDir, "goals")).load(workspaceDir)?.status).toBe("active");
+	});
+});
+
+describe("End-to-end HTTP/SSE fault injection, alternating-role recovery & log/compaction hygiene", () => {
+	let tempDir: string;
+	let session: AgentSession | undefined;
+
+	beforeEach(() => {
+		tempDir = mkdtempSync(join(tmpdir(), "porkipi-goal-http-"));
+	});
+
+	afterEach(() => {
+		session?.dispose();
+		session = undefined;
+		rmSync(tempDir, { recursive: true, force: true });
+	});
+
+	it("canonicalizes symlinked workspace directories, collapses tqdm \\r progress bars, and omits NUL binary logs", () => {
+		const realWorkspace = join(tempDir, "real-ws");
+		const symlinkWorkspace = join(tempDir, "link-ws");
+		mkdirSync(realWorkspace, { recursive: true });
+		symlinkSync(realWorkspace, symlinkWorkspace);
+
+		const store = new GoalStore(join(tempDir, "goals"));
+		expect(store.getPath(realWorkspace)).toBe(store.getPath(symlinkWorkspace));
+		const cp = createGoalCheckpoint({ cwd: symlinkWorkspace, objective: "Symlink test" });
+		store.save(cp);
+		expect(store.load(realWorkspace)?.id).toBe(cp.id);
+
+		const tqdmLog = join(realWorkspace, "train.log");
+		writeFileSync(tqdmLog, "warning: lr warmup\n\x1b[32m10%\x1b[0m\r50%\r100% step 200/200\nfinal loss: 0.041\n");
+		expect(readLogTail("train.log", 10, 500, symlinkWorkspace)).toBe(
+			"warning: lr warmup\n100% step 200/200\nfinal loss: 0.041",
+		);
+
+		const binLog = join(realWorkspace, "raw.bin");
+		writeFileSync(binLog, Buffer.from([0, 0, 0, 65, 0, 0, 66, 0]));
+		expect(readLogTail("raw.bin", 10, 500, realWorkspace)).toBe("[binary log output omitted]");
+
+		// Compaction file-op & serialization helpers must ignore errored/aborted partial tool calls
+		const erroredWrite = makeAssistantMessage({
+			stopReason: "error",
+			errorMessage: "terminated: read ECONNRESET",
+			content: [{ type: "toolCall", id: "call-partial", name: "write", arguments: { path: "src/foo.ts" } }],
+		});
+		const fileOps = { read: new Set<string>(["src/foo.ts"]), written: new Set<string>(), edited: new Set<string>() };
+		extractFileOpsFromMessage(erroredWrite, fileOps);
+		expect(fileOps.written.size).toBe(0);
+		expect(serializeConversation([erroredWrite])).toBe("");
+	});
+
+	it("survives real HTTP pre-header ECONNRESET + mid-chunk SSE truncation, keeps strict user/assistant alternation across recoverFailedGoalTurn, and honors Esc abortRetry", async () => {
+		let reqNum = 0;
+		const seenRequestMessages: Array<Array<{ role: string }>> = [];
+
+		const server = createServer((req, res) => {
+			reqNum++;
+			const bodyChunks: Buffer[] = [];
+			req.on("data", (c: Buffer) => bodyChunks.push(c));
+			req.on("end", () => {
+				try {
+					const parsed = JSON.parse(Buffer.concat(bodyChunks).toString("utf-8")) as {
+						messages?: Array<{ role: string }>;
+					};
+					if (Array.isArray(parsed.messages)) {
+						seenRequestMessages.push(parsed.messages);
+					}
+				} catch {
+					// ignore
+				}
+
+				// Requests 1..2: hard TCP reset before HTTP headers (ECONNRESET)
+				if (reqNum <= 2) {
+					req.socket.destroy();
+					return;
+				}
+				// Requests 3..5: HTTP 200 SSE headers followed by mid-JSON frame truncation + EOF
+				if (reqNum <= 5) {
+					res.writeHead(200, { "content-type": "text/event-stream" });
+					res.write(
+						'data: {"id":"chatcmpl-1","object":"chat.completion.chunk","choices":[{"index":0,"delta":{"content":"part',
+					);
+					res.end();
+					return;
+				}
+				// Request 6+: clean SSE completion
+				res.writeHead(200, { "content-type": "text/event-stream" });
+				res.write(
+					'data: {"id":"chatcmpl-ok","object":"chat.completion.chunk","choices":[{"index":0,"delta":{"role":"assistant","content":"Recovered cleanly"},"finish_reason":null}]}\n\n',
+				);
+				res.write(
+					'data: {"id":"chatcmpl-ok","object":"chat.completion.chunk","choices":[{"index":0,"delta":{},"finish_reason":"stop"}],"usage":{"prompt_tokens":20,"completion_tokens":4,"total_tokens":24}}\n\n',
+				);
+				res.write("data: [DONE]\n\n");
+				res.end();
+			});
+		});
+
+		await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", () => resolve()));
+		const port = (server.address() as AddressInfo).port;
+
+		try {
+			const localModel: Model<"openai-completions"> = {
+				id: "gpt-4o-mini",
+				name: "Local OpenAI-Compat Server",
+				api: "openai-completions",
+				provider: "openai",
+				baseUrl: `http://127.0.0.1:${port}/v1`,
+				reasoning: false,
+				input: ["text"],
+				cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+				contextWindow: 262_144,
+				maxTokens: 4096,
+			};
+
+			const sessionManager = SessionManager.inMemory();
+			const settingsManager = SettingsManager.create(tempDir, tempDir);
+			const authStorage = AuthStorage.create(join(tempDir, "auth.json"));
+			const modelRegistry = await createModelRegistry(authStorage, tempDir);
+			await authStorage.modify("openai", async () => ({ type: "api_key", key: "local-key" }));
+			// Keep outer maxRetries small (1) so requests 1..5 exhaust outer retries and test recoverFailedGoalTurn!
+			settingsManager.applyOverrides({
+				retry: {
+					enabled: true,
+					maxRetries: 1,
+					baseDelayMs: 5,
+					maxAgentDelayMs: 20,
+					provider: { maxRetries: 1, maxRetryDelayMs: 50 },
+				},
+			});
+
+			const agent = new Agent({
+				getApiKey: () => "local-key",
+				initialState: { model: localModel, systemPrompt: "System", tools: [] },
+				streamFn: (m, ctx, opts) => streamSimple(m, ctx, { ...opts, maxRetries: 1, maxRetryDelayMs: 50 }),
+			});
+
+			session = new AgentSession({
+				agent,
+				sessionManager,
+				settingsManager,
+				cwd: tempDir,
+				modelRuntime: getModelRuntime(modelRegistry),
+				resourceLoader: createTestResourceLoader(),
+			});
+
+			// First prompt hits 2 pre-header resets + mid-stream SSE JSON truncations and exhausts maxRetries=1
+			await session.prompt("[GOAL START] Build AAA car");
+			const lastAfterOutage = session.agent.state.messages.at(-1);
+			expect(lastAfterOutage?.role).toBe("assistant");
+
+			// Goal Mode recovery omits the trailing errored assistant AND replaces the trailing user prompt
+			const recovered = await session.recoverFailedGoalTurn("[GOAL RECOVERY · reset #1] Server back up");
+			expect(recovered).toBe(true);
+
+			// Projected messages must have ZERO errored assistant messages and ZERO consecutive user->user messages
+			const projected = session.agent.state.messages;
+			for (let i = 1; i < projected.length; i++) {
+				expect(projected[i].role === "user" && projected[i - 1].role === "user").toBe(false);
+			}
+			const finalRequestRoles = seenRequestMessages.at(-1)?.map((m) => m.role) ?? [];
+			for (let i = 1; i < finalRequestRoles.length; i++) {
+				expect(finalRequestRoles[i] === "user" && finalRequestRoles[i - 1] === "user").toBe(false);
+			}
+
+			// Verify abortRetry() during outer retry sleep marks agent_settled as aborted: true
+			reqNum = 3; // force mid-stream truncation again
+			settingsManager.applyOverrides({
+				retry: { enabled: true, maxRetries: 4, baseDelayMs: 5_000, maxAgentDelayMs: 10_000 },
+			});
+			let settledAborted: boolean | undefined;
+			session.subscribe((ev) => {
+				if (ev.type === "auto_retry_start") {
+					session?.abortRetry();
+				}
+				if (ev.type === "agent_settled") {
+					settledAborted = ev.aborted;
+				}
+			});
+			await session.prompt("Next turn");
+			expect(settledAborted).toBe(true);
+		} finally {
+			await new Promise<void>((resolve) => server.close(() => resolve()));
+		}
 	});
 });

@@ -1,6 +1,7 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
-import type { ProviderResponse } from "../src/types.ts";
+import type { AssistantMessage, ProviderResponse } from "../src/types.ts";
 import { isRetryableNetworkError, retryProviderRequest } from "../src/utils/provider-retry.ts";
+import { isRetryableAssistantError } from "../src/utils/retry.ts";
 
 function providerError(status: number | undefined, headers?: Record<string, string>): Error {
 	return Object.assign(new Error(`Provider error: ${status}`), {
@@ -249,5 +250,52 @@ describe("bare transport/socket error retries", () => {
 
 		await expect(retryProviderRequest(request, { maxRetries: 8 })).rejects.toBe(error);
 		expect(request).toHaveBeenCalledTimes(1);
+	});
+
+	it("classifies mid-stream truncated SSE JSON, LAN/stream codes, and Cloudflare/408 statuses as retryable while fast-failing deterministic 4xx errors", () => {
+		const assistantErr = (errorMessage: string): AssistantMessage => ({
+			role: "assistant",
+			content: [],
+			api: "openai-completions",
+			provider: "pgx",
+			model: "muse-glimmer-1.5",
+			usage: {
+				input: 0,
+				output: 0,
+				cacheRead: 0,
+				cacheWrite: 0,
+				totalTokens: 0,
+				cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
+			},
+			stopReason: "error",
+			errorMessage,
+			timestamp: Date.now(),
+		});
+
+		for (const code of ["EHOSTUNREACH", "ENETUNREACH", "ERR_STREAM_PREMATURE_CLOSE", "ERR_HTTP2_GOAWAY_SESSION"]) {
+			expect(isRetryableNetworkError(Object.assign(new Error("transport drop"), { code }))).toBe(true);
+			expect(isRetryableAssistantError(assistantErr(`connect ${code}`))).toBe(true);
+		}
+		for (const retryableMsg of [
+			"Error reading response: malformed server-sent event JSON.",
+			"Malformed SSE JSON in stream: Unexpected end of JSON input",
+			"Could not parse Anthropic SSE event: Unexpected EOF",
+			"Invalid Codex SSE JSON: truncated",
+			"408 Request Time-out",
+			"521 Web server is down",
+			"523 Origin is unreachable",
+			"529 status code (no body)",
+		]) {
+			expect(isRetryableAssistantError(assistantErr(retryableMsg))).toBe(true);
+		}
+		for (const nonRetryable4xx of [
+			"400 Bad Request: Unterminated string in JSON",
+			"400 Bad Request: Invalid schema property 'timeout_ms'",
+			"403 Forbidden: Account terminated",
+			"400 Bad Request (request_id: req-502-abc)",
+			'{"status":422,"message":"Validation error"}',
+		]) {
+			expect(isRetryableAssistantError(assistantErr(nonRetryable4xx))).toBe(false);
+		}
 	});
 });

@@ -485,6 +485,7 @@ export class AgentSession {
 	private _pendingCustomMessages: CustomMessage[] = [];
 
 	// Compaction state
+	private _isAbortingForManualCompaction = false;
 	private _compactionAbortController: AbortController | undefined = undefined;
 	private _autoCompactionAbortController: AbortController | undefined = undefined;
 	private _bgCompactionAbortController: AbortController | undefined = undefined;
@@ -3855,7 +3856,12 @@ export class AgentSession {
 	 * @param customInstructions Optional instructions for the compaction summary
 	 */
 	async compact(customInstructions?: string): Promise<CompactionResult> {
-		await this.abort();
+		this._isAbortingForManualCompaction = true;
+		try {
+			await this.abort();
+		} finally {
+			this._isAbortingForManualCompaction = false;
+		}
 		this._compactionAbortController = new AbortController();
 		this._emit({ type: "compaction_start", reason: "manual" });
 		let fromExtension = false;
@@ -4619,6 +4625,8 @@ export class AgentSession {
 				prewarmLivePrefix: (options) => this.prewarmLivePrefix(options),
 				getStagedCompactionStatus: () => this.getStagedCompactionStatus(),
 				setRetryPolicyOverride: (override) => this.setRetryPolicyOverride(override),
+				isAbortingForCompaction: () => this._isAbortingForManualCompaction,
+				recoverFailedGoalTurn: (recoveryPrompt) => this.recoverFailedGoalTurn(recoveryPrompt),
 				getSystemPrompt: () => this.systemPrompt,
 				getSystemPromptOptions: () => this._currentBaseSystemPromptOptions(),
 				executeTool: (callerId, name, args, options) => this._executeNestedToolCall(callerId, name, args, options),
@@ -4973,7 +4981,11 @@ export class AgentSession {
 			return false;
 		}
 
-		const delayMs = retryDelayMs(settings, this._retryAttempt);
+		const rawDelayMs = retryDelayMs(settings, this._retryAttempt);
+		const delayMs =
+			this._retryPolicyOverride?.jitter && rawDelayMs > 0
+				? Math.max(1, Math.round(rawDelayMs * (0.75 + Math.random() * 0.25)))
+				: rawDelayMs;
 
 		this._emit({
 			type: "auto_retry_start",
@@ -5005,7 +5017,61 @@ export class AgentSession {
 	 * Cancel in-progress retry.
 	 */
 	abortRetry(): void {
+		if (this._isAgentRunActive) {
+			this._agentRunAbortRequested = true;
+		}
 		this._retryAbortController?.abort();
+	}
+
+	/** Whether the current turn abort was initiated internally by manual `/compact`. */
+	isAbortingForCompaction(): boolean {
+		return this._isAbortingForManualCompaction;
+	}
+
+	/**
+	 * Omit any trailing errored/aborted assistant turn and replace any trailing recovery/cycle
+	 * user prompt before submitting `recoveryPrompt`, preventing orphaned partial tool calls and
+	 * consecutive `user -> user` messages across prolonged server restarts.
+	 */
+	async recoverFailedGoalTurn(recoveryPrompt: string): Promise<boolean> {
+		if (!this.isIdle) return false;
+		const messages = this.agent.state.messages;
+		const lastMsg = messages[messages.length - 1];
+		if (lastMsg?.role === "assistant" && (lastMsg.stopReason === "error" || lastMsg.stopReason === "aborted")) {
+			try {
+				this._omitRecoveryAttempt(lastMsg);
+			} catch {
+				// Ignore if entry is ephemeral or already omitted
+			}
+		}
+		const refreshed = this.agent.state.messages;
+		const trailing = refreshed[refreshed.length - 1];
+		let mergedPrompt = recoveryPrompt;
+		const origMarker = "\n\nOriginal interrupted turn prompt:\n";
+		if (trailing?.role === "user") {
+			const priorText = contentText(trailing.content, "").trim();
+			const entryId = this._findPersistedMessageEntryId(trailing);
+			if (entryId) {
+				try {
+					const editId = this.sessionManager.appendContextEdit(entryId, null);
+					const entry = this.sessionManager.getEntry(editId);
+					if (entry) this._emit({ type: "entry_appended", entry });
+					this._refreshFinalizedContext();
+					if (priorText && !priorText.startsWith("[GOAL RECOVERY")) {
+						mergedPrompt = `${recoveryPrompt}${origMarker}${priorText}`;
+					} else if (priorText) {
+						const markerIdx = priorText.indexOf(origMarker);
+						if (markerIdx >= 0) {
+							mergedPrompt = `${recoveryPrompt}${priorText.slice(markerIdx)}`;
+						}
+					}
+				} catch {
+					// Fall back to direct prompt if omission fails
+				}
+			}
+		}
+		await this.prompt(mergedPrompt, { streamingBehavior: "followUp" });
+		return true;
 	}
 
 	/** Whether auto-retry is currently in progress */

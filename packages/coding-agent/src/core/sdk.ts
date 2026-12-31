@@ -352,10 +352,15 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 				: baseMaxRetryDelayMs;
 		const httpIdleTimeoutMs = settingsManager.getHttpIdleTimeoutMs();
 		const effectiveTimeoutMs = httpIdleTimeoutMs === 0 ? 2147483647 : httpIdleTimeoutMs;
+		const baseTimeoutMs = options.timeoutMs ?? providerRetrySettings.timeoutMs ?? effectiveTimeoutMs;
+		const resolvedTimeoutMs =
+			retryOverride?.minTimeoutMs !== undefined && baseTimeoutMs > 0
+				? Math.max(baseTimeoutMs, retryOverride.minTimeoutMs)
+				: baseTimeoutMs;
 		const headerRunner = extensionRunnerRef.current;
 		return {
 			...options,
-			timeoutMs: options.timeoutMs ?? providerRetrySettings.timeoutMs ?? effectiveTimeoutMs,
+			timeoutMs: resolvedTimeoutMs,
 			websocketConnectTimeoutMs: options.websocketConnectTimeoutMs ?? settingsManager.getWebSocketConnectTimeoutMs(),
 			maxRetries: effectiveMaxRetries,
 			maxRetryDelayMs: effectiveMaxRetryDelayMs,

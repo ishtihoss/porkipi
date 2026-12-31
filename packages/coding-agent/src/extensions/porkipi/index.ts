@@ -14,7 +14,7 @@ import { readdir, readFile, realpath, stat } from "node:fs/promises";
 import { homedir } from "node:os";
 import { dirname, join } from "node:path";
 import type { ThinkingLevel } from "@earendil-works/pi-agent-core";
-import { getCurrentSystemMessage, getSystemMessageText } from "@earendil-works/pi-ai";
+import { getCurrentSystemMessage, getSystemMessageText, isRetryableNetworkError } from "@earendil-works/pi-ai";
 import {
 	type AssistantMessage,
 	isContextOverflow,
@@ -39,31 +39,43 @@ import type {
 	ExtensionCommandContext,
 	ExtensionContext,
 } from "../../core/extensions/types.ts";
+import { createLocalBashOperations } from "../../core/tools/bash.ts";
 import { formatCwdForFooter, formatTokens } from "../../modes/interactive/components/footer.ts";
 import { editInExternalEditor, stopForExternalEditor } from "../../modes/interactive/external-editor.ts";
+import { getPathComparisonKey } from "../../utils/paths.ts";
+import { sanitizeBinaryOutput } from "../../utils/shell.ts";
 import {
+	activateGoalClock,
 	appendGoalCycle,
+	autoExtendExhaustedGoalLimits,
 	buildGoalContinuePrompt,
 	buildGoalForcePushPrompt,
 	buildGoalRecoveryPrompt,
 	buildGoalSubprocessWakePrompt,
 	buildGoalSystemSection,
+	buildGoalVerificationFailedPrompt,
 	computeGoalBackoffMs,
+	computeLogOnlyPollDelayMs,
 	computeSubprocessPollDelayMs,
 	createGoalCheckpoint,
 	extractCommandLogPath,
+	extractDetachedPidFromOutput,
 	formatGoalDuration,
-	GOAL_DEFAULT_BUDGET_MS,
-	GOAL_DEFAULT_MAX_CYCLES,
 	GOAL_RETRY_OVERRIDE,
+	GOAL_VERIFY_TIMEOUT_MS,
 	type GoalCheckpoint,
 	GoalStore,
 	type GoalSubprocessRef,
-	isPidAlive,
+	getGoalElapsedMs,
+	isDetachedShellCommand,
+	isGoalOwnedByAnotherLiveProcess,
 	parseGoalDirectives,
 	parseGoalResumeArgs,
 	parseGoalStartArgs,
+	pauseGoalClock,
 	probeGoalSubprocesses,
+	probeOsPidIdentity,
+	resolveGoalLogPath,
 	upsertGoalSubprocess,
 } from "./goal-store.ts";
 import {
@@ -382,6 +394,7 @@ export default function porkipiExtension(pi: ExtensionAPI) {
 	// Goal Mode state (long-running autonomous loops with checkpointing, ECONNRESET survival & subprocess re-attach)
 	let goalStoreRef: { dir: string; store: GoalStore } | undefined;
 	let activeGoal: GoalCheckpoint | undefined;
+	let lastAppliedGoalSystemKey = "";
 	let goalWidgetMounted = false;
 	let goalWidgetRenderRef: (() => void) | undefined;
 	let goalContinueTimer: ReturnType<typeof setTimeout> | undefined;
@@ -389,18 +402,27 @@ export default function porkipiExtension(pi: ExtensionAPI) {
 	let goalRecoveryNextAtMs: number | undefined;
 	let goalRecoveryCountdownTimer: ReturnType<typeof setInterval> | undefined;
 	let goalSubprocessPollTimer: ReturnType<typeof setTimeout> | undefined;
+	let goalDeferredPromptTimer: ReturnType<typeof setTimeout> | undefined;
 	let goalSubprocessPollCount = 0;
 	let goalSubprocessWaitStartedAtMs = 0;
 	let goalLogOnlyWaitActive = false;
 	let goalPausedForManualCompact = false;
 	let goalDeferredPromptAfterCompact: string | undefined;
+	let goalInterruptedWaitByUser = false;
+	let goalVerifyInFlight: { goalId: string; command: string; startedAtMs: number; abort: AbortController } | undefined;
 	let goalEscapeUnsub: (() => void) | undefined;
+	let uiPromptDepth = 0;
+	let watchdogAutoAbortedTurn = false;
+	let consecutiveWatchdogAborts = 0;
+	let lastCheckpointSaveErrorAlerted = false;
 	const GOAL_MAX_SUBPROCESS_QUIET_POLL_MS = 120_000;
-	const GOAL_LOG_ONLY_WAIT_MS = 15_000;
 	const GOAL_BUSY_RETRY_DELAY_MS = 1_000;
+	const GOAL_MAX_WATCHDOG_AUTO_RECOVERIES = 3;
 	const goalActiveToolRefs = new Map<string, { goalId: string; ref: GoalSubprocessRef }>();
 	let lastAssistantMessage: AssistantMessage | undefined;
 	let lastAssistantText = "";
+	let turnGoalArtifacts: string[] = [];
+	let turnGoalNotes: string[] = [];
 	let goalTurnStartedAtMs = 0;
 	let pendingPrewarmCorrelation:
 		| {
@@ -1215,38 +1237,49 @@ export default function porkipiExtension(pi: ExtensionAPI) {
 			clearTimeout(goalSubprocessPollTimer);
 			goalSubprocessPollTimer = undefined;
 		}
+		if (goalDeferredPromptTimer) {
+			clearTimeout(goalDeferredPromptTimer);
+			goalDeferredPromptTimer = undefined;
+		}
+		if (goalVerifyInFlight) {
+			const runningVerify = goalVerifyInFlight;
+			goalVerifyInFlight = undefined;
+			runningVerify.abort.abort();
+		}
 		goalRecoveryNextAtMs = undefined;
 		goalSubprocessPollCount = 0;
 		goalSubprocessWaitStartedAtMs = 0;
 		goalLogOnlyWaitActive = false;
 	};
 
-	const pauseActiveGoal = (ctx: ExtensionContext, reason: string) => {
-		if (!activeGoal || activeGoal.status !== "active") return;
-		stopGoalTimers();
-		goalPausedForManualCompact = false;
-		goalDeferredPromptAfterCompact = undefined;
-		activeGoal.status = "paused";
-		const probe = probeGoalSubprocesses(activeGoal.pendingSubprocesses, { baseDir: activeGoal.cwd });
-		activeGoal.pendingSubprocesses = probe.updated;
-		syncGoalRetryPolicy(ctx);
-		saveGoalCheckpoint();
-		mountGoalWidget(ctx);
-		recordWorklog("GOAL", `Paused goal ${activeGoal.id} at cycle ${activeGoal.cycle}: ${reason}`);
-		if (ctx.hasUI) {
-			ctx.ui.notify(
-				`Goal paused at cycle ${activeGoal.cycle} (${reason}). Run /goal resume or press Option+M force-push to continue, or /goal stop to cancel.`,
-				"warning",
-			);
+	const computeGoalSystemKey = (): string => {
+		if (!activeGoal || activeGoal.status !== "active") return "";
+		return `${activeGoal.id}:${activeGoal.objective}:${activeGoal.budgetMs}:${activeGoal.maxCycles}:${activeGoal.verifyCommand ?? ""}`;
+	};
+
+	const syncGoalSystemCacheState = (ctx?: ExtensionContext) => {
+		const nextKey = computeGoalSystemKey();
+		if (nextKey !== lastAppliedGoalSystemKey) {
+			lastAppliedGoalSystemKey = nextKey;
+			cancelBgStageTimer(ctx ?? activeCtx, "config_change");
 		}
 	};
 
-	const saveGoalCheckpoint = () => {
+	const saveGoalCheckpoint = (ctx?: ExtensionContext) => {
 		if (!activeGoal) return;
 		try {
 			getGoalStore().save(activeGoal);
-		} catch {
-			// Ignore non-fatal checkpoint write errors
+			lastCheckpointSaveErrorAlerted = false;
+		} catch (error) {
+			if (!lastCheckpointSaveErrorAlerted) {
+				lastCheckpointSaveErrorAlerted = true;
+				const errMsg = error instanceof Error ? error.message : String(error);
+				recordWorklog("ALERT", `Failed to persist Goal checkpoint: ${errMsg}`, { dedupeKey: "goal-save-err" });
+				const target = ctx ?? activeCtx;
+				if (target?.hasUI) {
+					target.ui.notify(`Warning: failed to write goal checkpoint to disk (${errMsg})`, "warning");
+				}
+			}
 		}
 		goalWidgetRenderRef?.();
 		requestRenderRef?.();
@@ -1255,6 +1288,30 @@ export default function porkipiExtension(pi: ExtensionAPI) {
 	const syncGoalRetryPolicy = (ctx?: ExtensionContext) => {
 		const target = ctx ?? activeCtx;
 		target?.setRetryPolicyOverride?.(activeGoal?.status === "active" ? GOAL_RETRY_OVERRIDE : undefined);
+		syncGoalSystemCacheState(target);
+	};
+
+	const pauseActiveGoal = (ctx: ExtensionContext, reason: string) => {
+		if (!activeGoal || activeGoal.status !== "active") return;
+		stopGoalTimers();
+		goalPausedForManualCompact = false;
+		goalDeferredPromptAfterCompact = undefined;
+		goalInterruptedWaitByUser = false;
+		const now = Date.now();
+		pauseGoalClock(activeGoal, now);
+		activeGoal.status = "paused";
+		const probe = probeGoalSubprocesses(activeGoal.pendingSubprocesses, { nowMs: now, baseDir: activeGoal.cwd });
+		activeGoal.pendingSubprocesses = probe.updated;
+		syncGoalRetryPolicy(ctx);
+		saveGoalCheckpoint(ctx);
+		mountGoalWidget(ctx);
+		recordWorklog("GOAL", `Paused goal ${activeGoal.id} at cycle ${activeGoal.cycle}: ${reason}`);
+		if (ctx.hasUI) {
+			ctx.ui.notify(
+				`Goal paused at cycle ${activeGoal.cycle} (${reason}). Run /goal resume or Option+M with guidance to continue, or /goal stop to cancel.`,
+				"warning",
+			);
+		}
 	};
 
 	const clearGoalWidget = (ctx?: ExtensionContext) => {
@@ -1287,10 +1344,23 @@ export default function porkipiExtension(pi: ExtensionAPI) {
 					const g = activeGoal;
 					if (!g || g.status === "completed" || g.status === "cancelled") return [];
 					const now = Date.now();
-					const elapsed = formatGoalDuration(now - g.createdAtMs);
+					const elapsed = formatGoalDuration(getGoalElapsedMs(g, now));
 					const budgetPart = g.budgetMs > 0 ? `${elapsed}/${formatGoalDuration(g.budgetMs)}` : elapsed;
 					const resetPart = g.transientErrorCount > 0 ? ` · ${g.transientErrorCount} resets` : "";
 					const objPreview = g.objective.replace(/\s+/g, " ").trim().slice(0, 72);
+
+					if (goalVerifyInFlight && goalVerifyInFlight.goalId === g.id && g.status === "active") {
+						const verifyElapsed = formatGoalDuration(now - goalVerifyInFlight.startedAtMs);
+						const line1 =
+							thm.bold(thm.fg("accent", "GOAL VERIFYING")) +
+							thm.fg("borderMuted", " [") +
+							thm.fg("mdLink", `cycle ${g.cycle} · ${verifyElapsed}`) +
+							thm.fg("borderMuted", "] ") +
+							thm.fg("muted", `$ ${goalVerifyInFlight.command.slice(0, 64)}`) +
+							thm.fg("borderMuted", " · ") +
+							thm.fg("dim", "Esc pauses · /goal stop");
+						return [truncateToWidth(line1, width, "…")];
+					}
 
 					if (goalRecoveryNextAtMs !== undefined && g.status === "active") {
 						const remSec = Math.max(1, Math.ceil((goalRecoveryNextAtMs - now) / 1000));
@@ -1339,7 +1409,7 @@ export default function porkipiExtension(pi: ExtensionAPI) {
 						g.status === "active"
 							? "/goal status · /goal stop"
 							: g.status === "paused"
-								? "/goal resume · Option+M continues · /goal stop"
+								? "/goal resume · Option+M <msg> steers · /goal stop"
 								: "/goal resume · /goal stop";
 					const line1 =
 						thm.bold(thm.fg(badgeTone, badgeLabel)) +
@@ -1364,20 +1434,47 @@ export default function porkipiExtension(pi: ExtensionAPI) {
 		return `${withOverride}\n\n${buildGoalSystemSection(activeGoal)}`;
 	};
 
+	const isGoalDispatchBlocked = (ctx: ExtensionContext): boolean =>
+		autoCompactInFlight || compactionLive.active || uiPromptDepth > 0 || !ctx.isIdle();
+
+	const scheduleDeferredGoalPrompt = (ctx: ExtensionContext, prompt: string, delayMs = 60) => {
+		if (!activeGoal || activeGoal.status !== "active") return;
+		if (goalDeferredPromptTimer) clearTimeout(goalDeferredPromptTimer);
+		goalDeferredPromptTimer = setTimeout(() => {
+			try {
+				goalDeferredPromptTimer = undefined;
+				if (!activeGoal || activeGoal.status !== "active") return;
+				if (ctx.hasPendingMessages()) return;
+				if (isGoalDispatchBlocked(ctx)) {
+					scheduleDeferredGoalPrompt(ctx, prompt, GOAL_BUSY_RETRY_DELAY_MS);
+					return;
+				}
+				cancelBgStageTimer(ctx, "turn_start");
+				pi.sendUserMessage(prompt, { deliverAs: "followUp" });
+			} catch {
+				stopGoalTimers();
+			}
+		}, delayMs);
+		if (typeof goalDeferredPromptTimer.unref === "function") goalDeferredPromptTimer.unref();
+	};
+
 	const scheduleGoalContinue = (ctx: ExtensionContext, subprocessSummary?: string, delayMs = 200) => {
 		if (!activeGoal || activeGoal.status !== "active") return;
 		if (goalContinueTimer) clearTimeout(goalContinueTimer);
 		goalContinueTimer = setTimeout(() => {
-			goalContinueTimer = undefined;
-			if (!activeGoal || activeGoal.status !== "active") return;
-			if (ctx.hasPendingMessages()) return;
-			if (autoCompactInFlight || compactionLive.active) return;
-			if (!ctx.isIdle()) {
-				scheduleGoalContinue(ctx, subprocessSummary, GOAL_BUSY_RETRY_DELAY_MS);
-				return;
+			try {
+				goalContinueTimer = undefined;
+				if (!activeGoal || activeGoal.status !== "active") return;
+				if (ctx.hasPendingMessages()) return;
+				if (isGoalDispatchBlocked(ctx)) {
+					scheduleGoalContinue(ctx, subprocessSummary, GOAL_BUSY_RETRY_DELAY_MS);
+					return;
+				}
+				cancelBgStageTimer(ctx, "turn_start");
+				pi.sendUserMessage(buildGoalContinuePrompt(activeGoal, subprocessSummary), { deliverAs: "followUp" });
+			} catch {
+				stopGoalTimers();
 			}
-			cancelBgStageTimer(ctx, "turn_start");
-			pi.sendUserMessage(buildGoalContinuePrompt(activeGoal, subprocessSummary));
 		}, delayMs);
 		if (typeof goalContinueTimer.unref === "function") goalContinueTimer.unref();
 	};
@@ -1394,58 +1491,72 @@ export default function porkipiExtension(pi: ExtensionAPI) {
 		const isLogOnly = goalLogOnlyWaitActive;
 		const delayMs =
 			options?.delayMs ??
-			(isLogOnly ? GOAL_LOG_ONLY_WAIT_MS : computeSubprocessPollDelayMs(goalSubprocessPollCount));
+			(isLogOnly
+				? computeLogOnlyPollDelayMs(goalSubprocessPollCount)
+				: computeSubprocessPollDelayMs(goalSubprocessPollCount));
 		if (options?.delayMs === undefined) {
 			goalSubprocessPollCount += 1;
 		}
 		mountGoalWidget(ctx);
 		goalSubprocessPollTimer = setTimeout(() => {
-			goalSubprocessPollTimer = undefined;
-			if (!activeGoal || activeGoal.status !== "active") return;
-			const now = Date.now();
-			if (activeGoal.budgetMs > 0 && now - activeGoal.createdAtMs >= activeGoal.budgetMs) {
-				activeGoal.status = "paused";
-				stopGoalTimers();
-				syncGoalRetryPolicy(ctx);
-				saveGoalCheckpoint();
-				if (ctx.hasUI) {
-					ctx.ui.notify(
-						`Goal paused: time budget (${formatGoalDuration(activeGoal.budgetMs)}) reached during subprocess wait. Run /goal resume --budget 2h to continue.`,
-						"warning",
-					);
+			try {
+				goalSubprocessPollTimer = undefined;
+				if (!activeGoal || activeGoal.status !== "active") return;
+				const now = Date.now();
+				if (activeGoal.budgetMs > 0 && getGoalElapsedMs(activeGoal, now) >= activeGoal.budgetMs) {
+					pauseGoalClock(activeGoal, now);
+					activeGoal.status = "paused";
+					stopGoalTimers();
+					syncGoalRetryPolicy(ctx);
+					saveGoalCheckpoint(ctx);
+					mountGoalWidget(ctx);
+					if (ctx.hasUI) {
+						ctx.ui.notify(
+							`Goal paused: time budget (${formatGoalDuration(activeGoal.budgetMs)}) reached during subprocess wait. Run /goal resume (or /goal resume --budget 2h) to continue.`,
+							"warning",
+						);
+					}
+					return;
 				}
-				return;
+				if (ctx.hasPendingMessages()) return;
+				if (isGoalDispatchBlocked(ctx)) {
+					scheduleGoalSubprocessPoll(ctx, { logOnly: isLogOnly, delayMs: GOAL_BUSY_RETRY_DELAY_MS });
+					return;
+				}
+				const probe = probeGoalSubprocesses(activeGoal.pendingSubprocesses, {
+					nowMs: now,
+					baseDir: activeGoal.cwd,
+				});
+				activeGoal.pendingSubprocesses = probe.updated;
+				saveGoalCheckpoint(ctx);
+				const waitedMs = now - goalSubprocessWaitStartedAtMs;
+				const shouldWake =
+					isLogOnly ||
+					probe.newlyExited.length > 0 ||
+					probe.active.length === 0 ||
+					waitedMs >= GOAL_MAX_SUBPROCESS_QUIET_POLL_MS;
+				if (!shouldWake) {
+					scheduleGoalSubprocessPoll(ctx);
+					return;
+				}
+				if (!isLogOnly) {
+					goalSubprocessPollCount = 0;
+					goalSubprocessWaitStartedAtMs = 0;
+				}
+				activeGoal.cycle += 1;
+				saveGoalCheckpoint(ctx);
+				recordWorklog(
+					"GOAL",
+					`Waking goal cycle ${activeGoal.cycle} (${probe.newlyExited.length} exited, ${probe.active.length} still running)`,
+				);
+				cancelBgStageTimer(ctx, "turn_start");
+				const summary = probe.activeOrRecentSummaryLines.join("\n") || "(no tracked subprocess output)";
+				pi.sendUserMessage(buildGoalSubprocessWakePrompt(activeGoal, summary, probe.newlyExited.length), {
+					deliverAs: "followUp",
+				});
+			} catch {
+				stopGoalTimers();
 			}
-			if (ctx.hasPendingMessages()) return;
-			if (autoCompactInFlight || compactionLive.active) return;
-			if (!ctx.isIdle()) {
-				scheduleGoalSubprocessPoll(ctx, { logOnly: isLogOnly, delayMs: GOAL_BUSY_RETRY_DELAY_MS });
-				return;
-			}
-			const probe = probeGoalSubprocesses(activeGoal.pendingSubprocesses, { nowMs: now, baseDir: activeGoal.cwd });
-			activeGoal.pendingSubprocesses = probe.updated;
-			saveGoalCheckpoint();
-			const waitedMs = now - goalSubprocessWaitStartedAtMs;
-			const shouldWake =
-				isLogOnly ||
-				probe.newlyExited.length > 0 ||
-				probe.active.length === 0 ||
-				waitedMs >= GOAL_MAX_SUBPROCESS_QUIET_POLL_MS;
-			if (!shouldWake) {
-				scheduleGoalSubprocessPoll(ctx);
-				return;
-			}
-			goalSubprocessPollCount = 0;
-			goalSubprocessWaitStartedAtMs = 0;
-			goalLogOnlyWaitActive = false;
-			activeGoal.cycle += 1;
-			saveGoalCheckpoint();
-			recordWorklog(
-				"GOAL",
-				`Waking goal cycle ${activeGoal.cycle} (${probe.newlyExited.length} exited, ${probe.active.length} still running)`,
-			);
-			const summary = probe.summaryLines.join("\n") || "(no tracked subprocess output)";
-			pi.sendUserMessage(buildGoalSubprocessWakePrompt(activeGoal, summary, probe.newlyExited.length));
 		}, delayMs);
 		if (typeof goalSubprocessPollTimer.unref === "function") goalSubprocessPollTimer.unref();
 	};
@@ -1453,30 +1564,44 @@ export default function porkipiExtension(pi: ExtensionAPI) {
 	const dispatchGoalRecovery = (ctx: ExtensionContext, errorMessage: string, delayMs: number) => {
 		if (goalRecoveryTimer) clearTimeout(goalRecoveryTimer);
 		goalRecoveryTimer = setTimeout(() => {
-			goalRecoveryTimer = undefined;
-			if (!activeGoal || activeGoal.status !== "active") {
+			try {
+				goalRecoveryTimer = undefined;
+				if (!activeGoal || activeGoal.status !== "active") {
+					stopGoalTimers();
+					return;
+				}
+				if (ctx.hasPendingMessages()) {
+					stopGoalTimers();
+					return;
+				}
+				if (isGoalDispatchBlocked(ctx)) {
+					dispatchGoalRecovery(ctx, errorMessage, GOAL_BUSY_RETRY_DELAY_MS);
+					return;
+				}
 				stopGoalTimers();
-				return;
-			}
-			if (ctx.hasPendingMessages()) {
+				const probe = probeGoalSubprocesses(activeGoal.pendingSubprocesses, { baseDir: activeGoal.cwd });
+				activeGoal.pendingSubprocesses = probe.updated;
+				saveGoalCheckpoint(ctx);
+				cancelBgStageTimer(ctx, "turn_start");
+				const summary =
+					probe.activeOrRecentSummaryLines.length > 0 ? probe.activeOrRecentSummaryLines.join("\n") : undefined;
+				const recoveryPrompt = buildGoalRecoveryPrompt(activeGoal, errorMessage, summary);
+				if (ctx.recoverFailedGoalTurn) {
+					void ctx.recoverFailedGoalTurn(recoveryPrompt).then((recovered) => {
+						if (!recovered && activeGoal?.status === "active") {
+							try {
+								pi.sendUserMessage(recoveryPrompt, { deliverAs: "followUp" });
+							} catch {
+								stopGoalTimers();
+							}
+						}
+					});
+				} else {
+					pi.sendUserMessage(recoveryPrompt, { deliverAs: "followUp" });
+				}
+			} catch {
 				stopGoalTimers();
-				return;
 			}
-			if (autoCompactInFlight || compactionLive.active) {
-				stopGoalTimers();
-				return;
-			}
-			if (!ctx.isIdle()) {
-				dispatchGoalRecovery(ctx, errorMessage, GOAL_BUSY_RETRY_DELAY_MS);
-				return;
-			}
-			stopGoalTimers();
-			const probe = probeGoalSubprocesses(activeGoal.pendingSubprocesses, { baseDir: activeGoal.cwd });
-			activeGoal.pendingSubprocesses = probe.updated;
-			saveGoalCheckpoint();
-			cancelBgStageTimer(ctx, "turn_start");
-			const summary = probe.summaryLines.length > 0 ? probe.summaryLines.join("\n") : undefined;
-			pi.sendUserMessage(buildGoalRecoveryPrompt(activeGoal, errorMessage, summary));
 		}, delayMs);
 		if (typeof goalRecoveryTimer.unref === "function") goalRecoveryTimer.unref();
 	};
@@ -1496,10 +1621,13 @@ export default function porkipiExtension(pi: ExtensionAPI) {
 			summary: `Transient disconnect (#${activeGoal.transientErrorCount})`,
 			errorMessage,
 		});
-		if (activeGoal.budgetMs > 0 && now - activeGoal.createdAtMs >= activeGoal.budgetMs) {
+		const elapsedMs = getGoalElapsedMs(activeGoal, now);
+		if (activeGoal.budgetMs > 0 && elapsedMs >= activeGoal.budgetMs) {
+			pauseGoalClock(activeGoal, now);
 			activeGoal.status = "paused";
 			syncGoalRetryPolicy(ctx);
-			saveGoalCheckpoint();
+			saveGoalCheckpoint(ctx);
+			mountGoalWidget(ctx);
 			if (ctx.hasUI) {
 				ctx.ui.notify(
 					`Goal paused after transient error: time budget (${formatGoalDuration(activeGoal.budgetMs)}) reached. Run /goal resume to continue.`,
@@ -1508,12 +1636,11 @@ export default function porkipiExtension(pi: ExtensionAPI) {
 			}
 			return;
 		}
-		const remainingBudgetMs =
-			activeGoal.budgetMs > 0 ? Math.max(1_000, activeGoal.budgetMs - (now - activeGoal.createdAtMs)) : undefined;
+		const remainingBudgetMs = activeGoal.budgetMs > 0 ? Math.max(1_000, activeGoal.budgetMs - elapsedMs) : undefined;
 		const computedDelayMs = computeGoalBackoffMs(activeGoal.consecutiveTransientErrors);
 		const delayMs = remainingBudgetMs !== undefined ? Math.min(computedDelayMs, remainingBudgetMs) : computedDelayMs;
 		goalRecoveryNextAtMs = now + delayMs;
-		saveGoalCheckpoint();
+		saveGoalCheckpoint(ctx);
 		mountGoalWidget(ctx);
 		recordWorklog(
 			"GOAL",
@@ -1542,7 +1669,7 @@ export default function porkipiExtension(pi: ExtensionAPI) {
 
 	const resumeActiveGoalAfterCompaction = (ctx: ExtensionContext) => {
 		if (!activeGoal || activeGoal.status !== "active") return;
-		if (!ctx.isIdle() || ctx.hasPendingMessages()) return;
+		if (ctx.hasPendingMessages()) return;
 		const lastCycle = activeGoal.cycles[activeGoal.cycles.length - 1];
 		if (lastCycle?.outcome === "waiting") {
 			const hasPidRunning = activeGoal.pendingSubprocesses.some(
@@ -1552,9 +1679,191 @@ export default function porkipiExtension(pi: ExtensionAPI) {
 		} else {
 			const probe = probeGoalSubprocesses(activeGoal.pendingSubprocesses, { baseDir: activeGoal.cwd });
 			activeGoal.pendingSubprocesses = probe.updated;
-			saveGoalCheckpoint();
-			const summary = probe.summaryLines.length > 0 ? probe.summaryLines.join("\n") : undefined;
+			saveGoalCheckpoint(ctx);
+			const summary =
+				probe.activeOrRecentSummaryLines.length > 0 ? probe.activeOrRecentSummaryLines.join("\n") : undefined;
 			scheduleGoalContinue(ctx, summary);
+		}
+	};
+
+	const finalizeGoalCompleted = (
+		goal: GoalCheckpoint,
+		ctx: ExtensionContext,
+		turnStart: number,
+		now: number,
+		completeSummary: string,
+	) => {
+		stopGoalTimers();
+		goalActiveToolRefs.clear();
+		pauseGoalClock(goal, now);
+		goal.status = "completed";
+		appendGoalCycle(goal, {
+			cycle: goal.cycle,
+			startedAtMs: turnStart,
+			endedAtMs: now,
+			outcome: "completed",
+			summary: completeSummary,
+			...(goal.lastVerifiedArtifact ? { verifiedArtifact: goal.lastVerifiedArtifact } : {}),
+		});
+		syncGoalRetryPolicy(ctx);
+		saveGoalCheckpoint(ctx);
+		clearGoalWidget(ctx);
+		const elapsed = formatGoalDuration(getGoalElapsedMs(goal, now));
+		recordWorklog(
+			"GOAL",
+			`Goal completed in ${goal.cycle} cycle(s) (${elapsed}, ${goal.transientErrorCount} resets): ${completeSummary}`,
+		);
+		if (ctx.hasUI) {
+			ctx.ui.notify(
+				`Goal complete (${goal.cycle} cycles · ${elapsed} · ${goal.transientErrorCount} resets): ${completeSummary}`,
+				"info",
+			);
+		}
+	};
+
+	const runGoalVerification = (
+		goal: GoalCheckpoint,
+		ctx: ExtensionContext,
+		turnStart: number,
+		completeSummary: string,
+	) => {
+		const verifyCommand = goal.verifyCommand;
+		if (!verifyCommand) {
+			finalizeGoalCompleted(goal, ctx, turnStart, Date.now(), completeSummary);
+			return;
+		}
+		stopGoalTimers();
+		const abortController = new AbortController();
+		const verifyState = {
+			goalId: goal.id,
+			command: verifyCommand,
+			startedAtMs: Date.now(),
+			abort: abortController,
+		};
+		goalVerifyInFlight = verifyState;
+		mountGoalWidget(ctx);
+		recordWorklog("GOAL", `Running host --verify check for ${goal.id}: ${verifyCommand}`);
+
+		const chunks: Buffer[] = [];
+		let totalBytes = 0;
+		const maxRawBytes = 16 * 1024;
+		const bashOps = createLocalBashOperations();
+
+		void (async () => {
+			let exitCode: number | null = 1;
+			let timedOut = false;
+			try {
+				const res = await bashOps.exec(verifyCommand, goal.cwd, {
+					signal: abortController.signal,
+					timeout: Math.floor(GOAL_VERIFY_TIMEOUT_MS / 1000),
+					onData: (chunk) => {
+						chunks.push(chunk);
+						totalBytes += chunk.length;
+						while (totalBytes > maxRawBytes && chunks.length > 1) {
+							totalBytes -= chunks[0].length;
+							chunks.shift();
+						}
+					},
+				});
+				exitCode = res.exitCode;
+			} catch (error) {
+				if (abortController.signal.aborted) {
+					return;
+				}
+				const errMsg = error instanceof Error ? error.message : String(error);
+				timedOut = /^timeout:/i.test(errMsg);
+				if (!timedOut) {
+					chunks.push(Buffer.from(`\n${errMsg}\n`, "utf-8"));
+				}
+				exitCode = null;
+			} finally {
+				if (goalVerifyInFlight === verifyState) {
+					goalVerifyInFlight = undefined;
+				}
+			}
+
+			if (
+				abortController.signal.aborted ||
+				!activeGoal ||
+				activeGoal.id !== goal.id ||
+				activeGoal.status !== "active"
+			) {
+				return;
+			}
+			const doneNow = Date.now();
+			if (!timedOut && exitCode === 0) {
+				finalizeGoalCompleted(activeGoal, ctx, turnStart, doneNow, completeSummary);
+				return;
+			}
+
+			const rawOut = Buffer.concat(chunks).toString("utf-8");
+			const cleanLines = sanitizeBinaryOutput(stripAnsiSequences(rawOut))
+				.replace(/\r\n?/g, "\n")
+				.split("\n")
+				.map((l) => l.trimEnd())
+				.filter((l) => l.length > 0);
+			const tailText = cleanLines.slice(-60).join("\n").slice(-3600);
+			const failSummary = timedOut
+				? `Verification timed out: ${verifyCommand}`
+				: `Verification failed (exit ${exitCode ?? "unknown"}): ${verifyCommand}`;
+
+			appendGoalCycle(activeGoal, {
+				cycle: activeGoal.cycle,
+				startedAtMs: turnStart,
+				endedAtMs: doneNow,
+				outcome: "verification_failed",
+				summary: failSummary,
+			});
+
+			if (activeGoal.budgetMs > 0 && getGoalElapsedMs(activeGoal, doneNow) >= activeGoal.budgetMs) {
+				pauseGoalClock(activeGoal, doneNow);
+				activeGoal.status = "paused";
+				syncGoalRetryPolicy(ctx);
+				saveGoalCheckpoint(ctx);
+				mountGoalWidget(ctx);
+				if (ctx.hasUI) {
+					ctx.ui.notify(
+						`Goal paused after failed verification: time budget (${formatGoalDuration(activeGoal.budgetMs)}) reached. Run /goal resume to continue.`,
+						"warning",
+					);
+				}
+				return;
+			}
+			if (activeGoal.maxCycles > 0 && activeGoal.cycle >= activeGoal.maxCycles) {
+				pauseGoalClock(activeGoal, doneNow);
+				activeGoal.status = "paused";
+				syncGoalRetryPolicy(ctx);
+				saveGoalCheckpoint(ctx);
+				mountGoalWidget(ctx);
+				if (ctx.hasUI) {
+					ctx.ui.notify(
+						`Goal paused after failed verification: max cycles (${activeGoal.maxCycles}) reached. Run /goal resume to continue.`,
+						"warning",
+					);
+				}
+				return;
+			}
+
+			activeGoal.cycle += 1;
+			saveGoalCheckpoint(ctx);
+			mountGoalWidget(ctx);
+			recordWorklog("ALERT", `${failSummary} - continuing to cycle ${activeGoal.cycle}`);
+			if (ctx.hasUI) {
+				ctx.ui.notify(`${failSummary} - feeding failure back into cycle ${activeGoal.cycle}`, "warning");
+			}
+			const failPrompt = buildGoalVerificationFailedPrompt(activeGoal, verifyCommand, exitCode, tailText, timedOut);
+			scheduleDeferredGoalPrompt(ctx, failPrompt);
+		})();
+	};
+
+	const flushAccumulatedTurnDirectives = (goal: GoalCheckpoint) => {
+		if (turnGoalArtifacts.length > 0) {
+			goal.lastVerifiedArtifact = turnGoalArtifacts[turnGoalArtifacts.length - 1];
+			turnGoalArtifacts = [];
+		}
+		if (turnGoalNotes.length > 0) {
+			goal.lastProgressSummary = turnGoalNotes[turnGoalNotes.length - 1];
+			turnGoalNotes = [];
 		}
 	};
 
@@ -1569,18 +1878,38 @@ export default function porkipiExtension(pi: ExtensionAPI) {
 		const turnStart = goalTurnStartedAtMs || now;
 		const assistantMsg = lastAssistantMessage;
 		const assistantText = lastAssistantText;
+		const wasWatchdogAbort = watchdogAutoAbortedTurn;
+		const wasUserInterruptedWait = goalInterruptedWaitByUser;
 		lastAssistantMessage = undefined;
 		lastAssistantText = "";
+		watchdogAutoAbortedTurn = false;
+		goalInterruptedWaitByUser = false;
 
-		// Mid-task auto-compaction aborts the current turn internally; keep goal active ONLY when compaction actually started.
-		if (event.aborted && startedMidTaskCompact) {
-			saveGoalCheckpoint();
+		// Persist any <GOAL_ARTIFACT> / <GOAL_NOTE> captured across multi-turn tool calls in this run.
+		flushAccumulatedTurnDirectives(goal);
+
+		// Internal compaction abort (mid-task auto-compact or manual `/compact` while streaming): keep goal active.
+		if (event.aborted && (startedMidTaskCompact || ctx.isAbortingForCompaction?.())) {
+			saveGoalCheckpoint(ctx);
 			return;
+		}
+
+		// Watchdog auto-abort (`watchdog: "auto"`): recover up to 3 consecutive times before pausing unattended runs.
+		if (event.aborted && wasWatchdogAbort) {
+			consecutiveWatchdogAborts += 1;
+			if (consecutiveWatchdogAborts <= GOAL_MAX_WATCHDOG_AUTO_RECOVERIES) {
+				scheduleGoalRecovery(
+					ctx,
+					`Reasoning loop auto-aborted by watchdog (${consecutiveWatchdogAborts}/${GOAL_MAX_WATCHDOG_AUTO_RECOVERIES})`,
+				);
+				return;
+			}
 		}
 
 		// User Esc abort or Force-Push pre-abort: pause cleanly (never cancel/discard checkpoint).
 		if (event.aborted) {
 			stopGoalTimers();
+			pauseGoalClock(goal, now);
 			goal.status = "paused";
 			const probe = probeGoalSubprocesses(goal.pendingSubprocesses, { nowMs: now, baseDir: goal.cwd });
 			goal.pendingSubprocesses = probe.updated;
@@ -1592,12 +1921,12 @@ export default function porkipiExtension(pi: ExtensionAPI) {
 				summary: goal.lastProgressSummary ?? "Paused on abort",
 			});
 			syncGoalRetryPolicy(ctx);
-			saveGoalCheckpoint();
+			saveGoalCheckpoint(ctx);
 			mountGoalWidget(ctx);
 			recordWorklog("GOAL", `Goal paused at cycle ${goal.cycle} (checkpoint saved)`);
 			if (ctx.hasUI) {
 				ctx.ui.notify(
-					`Goal paused at cycle ${goal.cycle} (checkpoint saved). Run /goal resume or press Option+M force-push to continue, or /goal stop to cancel.`,
+					`Goal paused at cycle ${goal.cycle} (checkpoint saved). Run /goal resume or Option+M with guidance to continue, or /goal stop to cancel.`,
 					"warning",
 				);
 			}
@@ -1616,7 +1945,7 @@ export default function porkipiExtension(pi: ExtensionAPI) {
 			const ctxWindow = ctx.getContextUsage()?.contextWindow ?? ctx.model?.contextWindow ?? 0;
 			const overflow = isContextOverflow(assistantMsg, ctxWindow);
 			if (overflow && autoCompactInFlight) {
-				saveGoalCheckpoint();
+				saveGoalCheckpoint(ctx);
 				return;
 			}
 			if (!overflow && isRetryableAssistantError(assistantMsg)) {
@@ -1624,6 +1953,7 @@ export default function porkipiExtension(pi: ExtensionAPI) {
 				return;
 			}
 			stopGoalTimers();
+			pauseGoalClock(goal, now);
 			goal.status = "failed";
 			goal.lastError = errMsg;
 			appendGoalCycle(goal, {
@@ -1635,7 +1965,7 @@ export default function porkipiExtension(pi: ExtensionAPI) {
 				errorMessage: errMsg,
 			});
 			syncGoalRetryPolicy(ctx);
-			saveGoalCheckpoint();
+			saveGoalCheckpoint(ctx);
 			mountGoalWidget(ctx);
 			recordWorklog("ALERT", `Goal failed on non-retryable error: ${errMsg.slice(0, 140)}`);
 			if (ctx.hasUI) {
@@ -1646,6 +1976,8 @@ export default function porkipiExtension(pi: ExtensionAPI) {
 
 		// Completed assistant turn
 		goal.consecutiveTransientErrors = 0;
+		consecutiveWatchdogAborts = 0;
+		const isCleanStop = assistantMsg.stopReason === "stop";
 		const directives = parseGoalDirectives(assistantText);
 		if (directives.artifact) {
 			goal.lastVerifiedArtifact = directives.artifact;
@@ -1655,54 +1987,35 @@ export default function porkipiExtension(pi: ExtensionAPI) {
 			.map((l) => l.trim())
 			.find((l) => l.length > 0 && !l.startsWith("<GOAL_"))
 			?.slice(0, 140);
-		if (directives.note || directives.completeSummary || fallbackSummary) {
-			goal.lastProgressSummary = directives.note ?? directives.completeSummary ?? fallbackSummary;
+		if (directives.note || (isCleanStop && directives.completeSummary)) {
+			goal.lastProgressSummary = directives.note ?? directives.completeSummary;
+		} else if (!wasUserInterruptedWait && !goal.lastProgressSummary && fallbackSummary) {
+			goal.lastProgressSummary = fallbackSummary;
 		}
-		if (directives.wait) {
+
+		const effectiveWait = isCleanStop ? directives.wait : undefined;
+		if (effectiveWait) {
 			upsertGoalSubprocess(goal, {
-				pid: directives.wait.pid,
-				command: directives.wait.reason,
+				pid: effectiveWait.pid,
+				command: effectiveWait.reason,
 				toolName: "detached",
-				logPath: directives.wait.logPath,
-				reason: directives.wait.reason,
+				logPath: effectiveWait.logPath,
+				reason: effectiveWait.reason,
 				startedAtMs: now,
 				updatedAtMs: now,
-				status: directives.wait.pid !== undefined ? "running" : "unknown",
+				status: effectiveWait.pid !== undefined ? "running" : "unknown",
 			});
 		}
 
-		if (directives.completeSummary) {
-			stopGoalTimers();
-			goalActiveToolRefs.clear();
-			goal.status = "completed";
-			appendGoalCycle(goal, {
-				cycle: goal.cycle,
-				startedAtMs: turnStart,
-				endedAtMs: now,
-				outcome: "completed",
-				summary: directives.completeSummary,
-				...(goal.lastVerifiedArtifact ? { verifiedArtifact: goal.lastVerifiedArtifact } : {}),
-			});
-			syncGoalRetryPolicy(ctx);
-			saveGoalCheckpoint();
-			clearGoalWidget(ctx);
-			const elapsed = formatGoalDuration(now - goal.createdAtMs);
-			recordWorklog(
-				"GOAL",
-				`Goal completed in ${goal.cycle} cycle(s) (${elapsed}, ${goal.transientErrorCount} resets): ${directives.completeSummary}`,
-			);
-			if (ctx.hasUI) {
-				ctx.ui.notify(
-					`Goal complete (${goal.cycle} cycles · ${elapsed} · ${goal.transientErrorCount} resets): ${directives.completeSummary}`,
-					"info",
-				);
-			}
+		if (isCleanStop && directives.completeSummary) {
+			runGoalVerification(goal, ctx, turnStart, directives.completeSummary);
 			return;
 		}
 
-		// Check time budget or max cycles before advancing
-		if (goal.budgetMs > 0 && now - goal.createdAtMs >= goal.budgetMs) {
+		// Check active time budget or max cycles before advancing
+		if (goal.budgetMs > 0 && getGoalElapsedMs(goal, now) >= goal.budgetMs) {
 			stopGoalTimers();
+			pauseGoalClock(goal, now);
 			goal.status = "paused";
 			appendGoalCycle(goal, {
 				cycle: goal.cycle,
@@ -1713,7 +2026,7 @@ export default function porkipiExtension(pi: ExtensionAPI) {
 				...(goal.lastVerifiedArtifact ? { verifiedArtifact: goal.lastVerifiedArtifact } : {}),
 			});
 			syncGoalRetryPolicy(ctx);
-			saveGoalCheckpoint();
+			saveGoalCheckpoint(ctx);
 			mountGoalWidget(ctx);
 			if (ctx.hasUI) {
 				ctx.ui.notify(
@@ -1725,6 +2038,7 @@ export default function porkipiExtension(pi: ExtensionAPI) {
 		}
 		if (goal.maxCycles > 0 && goal.cycle >= goal.maxCycles) {
 			stopGoalTimers();
+			pauseGoalClock(goal, now);
 			goal.status = "paused";
 			appendGoalCycle(goal, {
 				cycle: goal.cycle,
@@ -1735,7 +2049,7 @@ export default function porkipiExtension(pi: ExtensionAPI) {
 				...(goal.lastVerifiedArtifact ? { verifiedArtifact: goal.lastVerifiedArtifact } : {}),
 			});
 			syncGoalRetryPolicy(ctx);
-			saveGoalCheckpoint();
+			saveGoalCheckpoint(ctx);
 			mountGoalWidget(ctx);
 			if (ctx.hasUI) {
 				ctx.ui.notify(
@@ -1749,24 +2063,41 @@ export default function porkipiExtension(pi: ExtensionAPI) {
 		const probe = probeGoalSubprocesses(goal.pendingSubprocesses, { nowMs: now, baseDir: goal.cwd });
 		goal.pendingSubprocesses = probe.updated;
 
-		// If the agent explicitly emitted <GOAL_WAIT ...> and a tracked subprocess is running (or log-only wait),
-		// poll on a timer with backoff while keeping the model connection closed.
-		if (directives.wait && (probe.active.length > 0 || directives.wait.pid === undefined)) {
-			appendGoalCycle(goal, {
-				cycle: goal.cycle,
-				startedAtMs: turnStart,
-				endedAtMs: now,
-				outcome: "waiting",
-				summary: directives.wait.reason,
-				...(goal.lastVerifiedArtifact ? { verifiedArtifact: goal.lastVerifiedArtifact } : {}),
-			});
-			saveGoalCheckpoint();
-			if (!autoCompactInFlight && !compactionLive.active) {
-				scheduleGoalSubprocessPoll(ctx, {
-					logOnly: directives.wait.pid === undefined && probe.active.length === 0,
-				});
-			}
+		// If the user asked a side-question during GOAL WAIT and the waited subprocess is still running, return to polling without burning a cycle.
+		if (wasUserInterruptedWait && !effectiveWait && probe.active.length > 0) {
+			saveGoalCheckpoint(ctx);
+			scheduleGoalSubprocessPoll(ctx, { logOnly: false });
 			return;
+		}
+
+		// Check whether the specific subprocess targeted by `<GOAL_WAIT ...>` is still running (or PID-less without an exited match).
+		if (effectiveWait) {
+			const waitLogKey = effectiveWait.logPath
+				? getPathComparisonKey(resolveGoalLogPath(effectiveWait.logPath, goal.cwd))
+				: undefined;
+			const matchingUpdated = probe.updated.find(
+				(p) =>
+					(effectiveWait.pid !== undefined && p.pid === effectiveWait.pid) ||
+					(waitLogKey !== undefined &&
+						p.logPath !== undefined &&
+						getPathComparisonKey(resolveGoalLogPath(p.logPath, goal.cwd)) === waitLogKey),
+			);
+			const targetStillPending =
+				matchingUpdated?.status === "running" ||
+				(effectiveWait.pid === undefined && matchingUpdated?.status !== "exited");
+			if (targetStillPending) {
+				appendGoalCycle(goal, {
+					cycle: goal.cycle,
+					startedAtMs: turnStart,
+					endedAtMs: now,
+					outcome: "waiting",
+					summary: effectiveWait.reason,
+					...(goal.lastVerifiedArtifact ? { verifiedArtifact: goal.lastVerifiedArtifact } : {}),
+				});
+				saveGoalCheckpoint(ctx);
+				scheduleGoalSubprocessPoll(ctx, { logOnly: matchingUpdated?.pid === undefined });
+				return;
+			}
 		}
 
 		appendGoalCycle(goal, {
@@ -1778,10 +2109,11 @@ export default function porkipiExtension(pi: ExtensionAPI) {
 			...(goal.lastVerifiedArtifact ? { verifiedArtifact: goal.lastVerifiedArtifact } : {}),
 		});
 		goal.cycle += 1;
-		saveGoalCheckpoint();
+		saveGoalCheckpoint(ctx);
 		mountGoalWidget(ctx);
-		if (!autoCompactInFlight && !compactionLive.active && !ctx.hasPendingMessages()) {
-			const summary = probe.summaryLines.length > 0 ? probe.summaryLines.join("\n") : undefined;
+		if (!ctx.hasPendingMessages()) {
+			const summary =
+				probe.activeOrRecentSummaryLines.length > 0 ? probe.activeOrRecentSummaryLines.join("\n") : undefined;
 			scheduleGoalContinue(ctx, summary);
 		}
 	};
@@ -1813,11 +2145,17 @@ export default function porkipiExtension(pi: ExtensionAPI) {
 					live.procInfo = parsePsDescendants(stdout, process.pid);
 					const tracked = goalActiveToolRefs.get(callId);
 					if (tracked && live.procInfo?.leafPid && tracked.ref.pid !== live.procInfo.leafPid) {
-						tracked.ref.pid = live.procInfo.leafPid;
-						tracked.ref.updatedAtMs = Date.now();
-						if (activeGoal?.status === "active" && activeGoal.id === tracked.goalId) {
-							upsertGoalSubprocess(activeGoal, tracked.ref);
-							saveGoalCheckpoint();
+						const pidCheck = probeOsPidIdentity(live.procInfo.leafPid, {
+							startedAtMs: tracked.ref.startedAtMs,
+						});
+						if (pidCheck.alive) {
+							tracked.ref.pid = live.procInfo.leafPid;
+							if (pidCheck.procStartTag) tracked.ref.procStartTag = pidCheck.procStartTag;
+							tracked.ref.updatedAtMs = Date.now();
+							if (activeGoal?.status === "active" && activeGoal.id === tracked.goalId) {
+								upsertGoalSubprocess(activeGoal, tracked.ref);
+								saveGoalCheckpoint();
+							}
 						}
 					}
 				}
@@ -2594,7 +2932,7 @@ export default function porkipiExtension(pi: ExtensionAPI) {
 
 	// ── Lifecycle Hooks ───────────────────────────────────────────────────────
 
-	pi.on("session_start", (_event, ctx) => {
+	pi.on("session_start", (event, ctx) => {
 		activeCtx = ctx;
 		const initStageStatus = ctx.getStagedCompactionStatus?.();
 		lastLoggedPrewarmSeq = initStageStatus?.lastPrewarmSeq ?? 0;
@@ -2623,36 +2961,79 @@ export default function porkipiExtension(pi: ExtensionAPI) {
 		goalActiveToolRefs.clear();
 		goalPausedForManualCompact = false;
 		goalDeferredPromptAfterCompact = undefined;
+		goalInterruptedWaitByUser = false;
+		uiPromptDepth = 0;
+		watchdogAutoAbortedTurn = false;
+		consecutiveWatchdogAborts = 0;
 		goalEscapeUnsub?.();
 		goalEscapeUnsub = undefined;
 		lastAssistantMessage = undefined;
 		lastAssistantText = "";
+		turnGoalArtifacts = [];
+		turnGoalNotes = [];
 		currentSessionId = ctx.sessionManager.getSessionId();
+		const startReason = event.reason;
 		const loadedGoal = ctx.cwd ? getGoalStore().load(ctx.cwd) : undefined;
-		if (
-			loadedGoal &&
-			loadedGoal.status === "active" &&
-			loadedGoal.sessionId &&
-			loadedGoal.sessionId !== currentSessionId
-		) {
-			// Another live session owns this workspace's active goal: never mutate or overwrite its checkpoint on startup.
+		if (loadedGoal && isGoalOwnedByAnotherLiveProcess(loadedGoal, currentSessionId)) {
+			// Another live session/process owns this workspace's active goal: never mutate or overwrite its checkpoint.
 			activeGoal = undefined;
 			syncGoalRetryPolicy(ctx);
 			clearGoalWidget(ctx);
 			if (ctx.hasUI) {
 				ctx.ui.notify(
-					`Another session has an active goal (${loadedGoal.id} · cycle ${loadedGoal.cycle}) in this workspace - run /goal resume to take over.`,
+					`Another live session (pid ${loadedGoal.ownerPid}) has an active goal (${loadedGoal.id} · cycle ${loadedGoal.cycle}) in this workspace - run /goal resume --force or wait for it to pause.`,
+					"info",
+				);
+			}
+		} else if (
+			startReason === "reload" &&
+			loadedGoal &&
+			loadedGoal.status === "active" &&
+			(!loadedGoal.sessionId || loadedGoal.sessionId === currentSessionId)
+		) {
+			activeGoal = loadedGoal;
+			activateGoalClock(activeGoal, Date.now());
+			syncGoalRetryPolicy(ctx);
+			saveGoalCheckpoint(ctx);
+			mountGoalWidget(ctx);
+			resumeActiveGoalAfterCompaction(ctx);
+		} else if (startReason === "new") {
+			// A brand-new `/new` session starts clean without inheriting a previous session's goal in memory.
+			if (
+				loadedGoal &&
+				loadedGoal.status === "active" &&
+				(!loadedGoal.sessionId || loadedGoal.ownerPid === process.pid)
+			) {
+				pauseGoalClock(loadedGoal, Date.now(), loadedGoal.updatedAtMs);
+				loadedGoal.status = "paused";
+				try {
+					getGoalStore().save(loadedGoal);
+				} catch {
+					// ignore non-fatal save error
+				}
+			}
+			activeGoal = undefined;
+			syncGoalRetryPolicy(ctx);
+			clearGoalWidget(ctx);
+			if (ctx.hasUI && loadedGoal && (loadedGoal.status === "paused" || loadedGoal.status === "active")) {
+				ctx.ui.notify(
+					`Saved goal checkpoint (${loadedGoal.id} · cycle ${loadedGoal.cycle}) remains paused on disk - run /goal resume to attach it here.`,
 					"info",
 				);
 			}
 		} else if (loadedGoal && (loadedGoal.status === "active" || loadedGoal.status === "paused")) {
 			activeGoal = loadedGoal;
-			// A prior active goal from this same session discovered after restart starts paused until explicitly resumed.
+			// A prior active goal discovered after crash/restart pauses cleanly (banking only runtime up to updatedAtMs).
 			if (activeGoal.status === "active") {
+				const now = Date.now();
+				pauseGoalClock(activeGoal, now, activeGoal.updatedAtMs);
 				activeGoal.status = "paused";
-				const probe = probeGoalSubprocesses(activeGoal.pendingSubprocesses, { baseDir: activeGoal.cwd });
+				const probe = probeGoalSubprocesses(activeGoal.pendingSubprocesses, {
+					nowMs: now,
+					baseDir: activeGoal.cwd,
+				});
 				activeGoal.pendingSubprocesses = probe.updated;
-				saveGoalCheckpoint();
+				saveGoalCheckpoint(ctx);
 			}
 			syncGoalRetryPolicy(ctx);
 			mountGoalWidget(ctx);
@@ -2670,12 +3051,15 @@ export default function porkipiExtension(pi: ExtensionAPI) {
 		if (ctx.hasUI && typeof ctx.ui.onTerminalInput === "function") {
 			goalEscapeUnsub = ctx.ui.onTerminalInput((data) => {
 				if (
+					uiPromptDepth === 0 &&
 					matchesKey(data, "escape") &&
 					activeGoal?.status === "active" &&
 					ctx.isIdle() &&
 					(goalRecoveryTimer !== undefined ||
 						goalSubprocessPollTimer !== undefined ||
-						goalContinueTimer !== undefined)
+						goalContinueTimer !== undefined ||
+						goalDeferredPromptTimer !== undefined ||
+						goalVerifyInFlight !== undefined)
 				) {
 					pauseActiveGoal(ctx, "Esc pressed during wait/recovery");
 					return { consume: true };
@@ -2738,17 +3122,28 @@ export default function porkipiExtension(pi: ExtensionAPI) {
 		}
 	});
 
+	pi.on("ui_prompt_start", () => {
+		uiPromptDepth += 1;
+	});
+
+	pi.on("ui_prompt_end", () => {
+		uiPromptDepth = Math.max(0, uiPromptDepth - 1);
+	});
+
 	pi.on("before_agent_start", (event, ctx) => {
 		cancelBgStageTimer(ctx, "turn_start");
 		stopGoalTimers();
 		lastAssistantMessage = undefined;
 		lastAssistantText = "";
+		turnGoalArtifacts = [];
+		turnGoalNotes = [];
+		watchdogAutoAbortedTurn = false;
 		goalTurnStartedAtMs = Date.now();
 		// Capture clean built-in system prompt on each turn so /system view/edit/reset stays exact
-		baseSystemPromptSnapshot = event.systemPrompt;
+		baseSystemPromptSnapshot = stripAppendedSystemInstructions(event.systemPrompt);
 		if (!systemPromptOverride && (!activeGoal || activeGoal.status !== "active")) return undefined;
 		return {
-			systemPrompt: applyEffectiveSystemPrompt(event.systemPrompt),
+			systemPrompt: applyEffectiveSystemPrompt(baseSystemPromptSnapshot),
 		};
 	});
 
@@ -2758,7 +3153,7 @@ export default function porkipiExtension(pi: ExtensionAPI) {
 		if (!current) return undefined;
 		const liveIdleBase = ctx.isIdle() ? stripAppendedSystemInstructions(ctx.getSystemPrompt() ?? "") : undefined;
 		const baseText =
-			baseSystemPromptSnapshot || liveIdleBase || stripAppendedSystemInstructions(getSystemMessageText(current));
+			liveIdleBase || baseSystemPromptSnapshot || stripAppendedSystemInstructions(getSystemMessageText(current));
 		const forced = applyEffectiveSystemPrompt(baseText);
 		let systemCount = 0;
 		for (const m of event.messages) {
@@ -2785,6 +3180,7 @@ export default function porkipiExtension(pi: ExtensionAPI) {
 
 	pi.on("model_select", (_event, ctx) => {
 		activeCtx = ctx;
+		baseSystemPromptSnapshot = "";
 		cancelBgStageTimer(ctx, "config_change");
 		pendingPrewarmCorrelation = undefined;
 		retryUnparkedPrewarmSource = undefined;
@@ -2825,6 +3221,10 @@ export default function porkipiExtension(pi: ExtensionAPI) {
 
 	pi.on("session_tree", (_event, ctx) => {
 		cancelBgStageTimer(ctx, "tree_navigate");
+		baseSystemPromptSnapshot = "";
+		if (activeGoal?.status === "active") {
+			pauseActiveGoal(ctx, "session tree navigated");
+		}
 		pendingPrewarmCorrelation = undefined;
 		retryUnparkedPrewarmSource = undefined;
 		retriedAbortedPrewarmCount = 0;
@@ -2834,13 +3234,18 @@ export default function porkipiExtension(pi: ExtensionAPI) {
 		requestRenderRef?.();
 	});
 
-	pi.on("session_shutdown", (_event, ctx) => {
+	pi.on("session_shutdown", (event, ctx) => {
 		cancelBgStageTimer(ctx, "shutdown");
 		stopGoalTimers();
 		if (activeGoal && activeGoal.status === "active") {
-			const probe = probeGoalSubprocesses(activeGoal.pendingSubprocesses, { baseDir: activeGoal.cwd });
+			const now = Date.now();
+			const probe = probeGoalSubprocesses(activeGoal.pendingSubprocesses, { nowMs: now, baseDir: activeGoal.cwd });
 			activeGoal.pendingSubprocesses = probe.updated;
-			saveGoalCheckpoint();
+			if (event.reason !== "reload") {
+				pauseGoalClock(activeGoal, now);
+				activeGoal.status = "paused";
+			}
+			saveGoalCheckpoint(ctx);
 		}
 		goalEscapeUnsub?.();
 		goalEscapeUnsub = undefined;
@@ -2990,8 +3395,8 @@ export default function porkipiExtension(pi: ExtensionAPI) {
 		goalDeferredPromptAfterCompact = undefined;
 		const resumeManualGoal = goalPausedForManualCompact;
 		goalPausedForManualCompact = false;
-		if (deferredPrompt && activeGoal?.status === "active" && !ctx.hasPendingMessages()) {
-			pi.sendUserMessage(deferredPrompt, ctx.isIdle() ? undefined : { deliverAs: "steer" });
+		if (deferredPrompt && activeGoal?.status === "active") {
+			scheduleDeferredGoalPrompt(ctx, deferredPrompt);
 		} else if (resumeManualGoal && !midTaskAutoCompactResuming) {
 			resumeActiveGoalAfterCompaction(ctx);
 		}
@@ -3015,8 +3420,8 @@ export default function porkipiExtension(pi: ExtensionAPI) {
 		);
 		if (event.aborted && activeGoal?.status === "active") {
 			pauseActiveGoal(ctx, "compaction cancelled");
-		} else if (!event.aborted && deferredPrompt && activeGoal?.status === "active" && !ctx.hasPendingMessages()) {
-			pi.sendUserMessage(deferredPrompt, ctx.isIdle() ? undefined : { deliverAs: "steer" });
+		} else if (!event.aborted && deferredPrompt && activeGoal?.status === "active") {
+			scheduleDeferredGoalPrompt(ctx, deferredPrompt);
 		} else if (!event.aborted && resumeManualGoal && !midTaskAutoCompactResuming) {
 			resumeActiveGoalAfterCompaction(ctx);
 		}
@@ -3033,7 +3438,11 @@ export default function porkipiExtension(pi: ExtensionAPI) {
 		if (event.source === "extension") return { action: "continue" };
 
 		// Manual input preempts any queued autonomous continuation/recovery/poll timer.
+		const wasWaitingOnSubprocess = goalSubprocessPollTimer !== undefined;
 		stopGoalTimers();
+		if (wasWaitingOnSubprocess && !event.forcePush && activeGoal?.status === "active") {
+			goalInterruptedWaitByUser = true;
+		}
 
 		let effectiveText = event.text;
 		let transformed = false;
@@ -3055,24 +3464,37 @@ export default function porkipiExtension(pi: ExtensionAPI) {
 			transformed = true;
 		}
 
-		// Force-push resume: detect an existing active/paused goal checkpoint and continue it instead of restarting.
+		// Force-push resume: only resume a goal owned by THIS session (never hijack another tab or a fresh `/new` session).
 		if (event.forcePush && !effectiveText.trimStart().startsWith("/goal")) {
-			const candidate = activeGoal ?? (ctx.cwd ? getGoalStore().load(ctx.cwd) : undefined);
-			if (candidate && (candidate.status === "paused" || candidate.status === "active")) {
-				activeGoal = candidate;
-				activeGoal.status = "active";
-				activeGoal.sessionId = currentSessionId || ctx.sessionManager.getSessionId();
+			const sid = currentSessionId || ctx.sessionManager.getSessionId();
+			if (
+				activeGoal &&
+				(activeGoal.status === "paused" || activeGoal.status === "active") &&
+				(!activeGoal.sessionId || activeGoal.sessionId === sid)
+			) {
+				const now = Date.now();
+				const extensions = autoExtendExhaustedGoalLimits(activeGoal, now);
+				activateGoalClock(activeGoal, now);
+				activeGoal.sessionId = sid;
 				activeGoal.consecutiveTransientErrors = 0;
-				const probe = probeGoalSubprocesses(activeGoal.pendingSubprocesses, { baseDir: activeGoal.cwd });
+				const probe = probeGoalSubprocesses(activeGoal.pendingSubprocesses, {
+					nowMs: now,
+					baseDir: activeGoal.cwd,
+				});
 				activeGoal.pendingSubprocesses = probe.updated;
 				syncGoalRetryPolicy(ctx);
-				saveGoalCheckpoint();
+				saveGoalCheckpoint(ctx);
 				mountGoalWidget(ctx);
-				recordWorklog("GOAL", `Force-push resumed ${activeGoal.id} at cycle ${activeGoal.cycle}`);
+				const extSuffix = extensions.length > 0 ? ` · ${extensions.join(", ")}` : "";
+				recordWorklog("GOAL", `Force-push resumed ${activeGoal.id} at cycle ${activeGoal.cycle}${extSuffix}`);
 				if (ctx.hasUI) {
-					ctx.ui.notify(`Resuming goal ${activeGoal.id} from cycle ${activeGoal.cycle} (force-push)`, "info");
+					ctx.ui.notify(
+						`Resuming goal ${activeGoal.id} from cycle ${activeGoal.cycle} (force-push${extSuffix})`,
+						"info",
+					);
 				}
-				const summary = probe.summaryLines.length > 0 ? probe.summaryLines.join("\n") : undefined;
+				const summary =
+					probe.activeOrRecentSummaryLines.length > 0 ? probe.activeOrRecentSummaryLines.join("\n") : undefined;
 				return {
 					action: "transform",
 					text: buildGoalForcePushPrompt(activeGoal, effectiveText, summary),
@@ -3210,13 +3632,14 @@ export default function porkipiExtension(pi: ExtensionAPI) {
 						renderAlertWidget(ctx, telemetry.loopAlert, true);
 						recordWorklog("ALERT", telemetry.loopAlert, { dedupeKey: "loop" });
 						if (config.watchdog === "auto") {
+							watchdogAutoAbortedTurn = true;
 							ctx.abort();
 							if (ctx.hasUI) {
-								ctx.ui.notify(`⚠ PorkiPi watchdog auto-aborted a reasoning loop (${loop.reason}).`, "warning");
+								ctx.ui.notify(`PorkiPi watchdog auto-aborted a reasoning loop (${loop.reason}).`, "warning");
 							}
 						} else if (ctx.hasUI) {
 							ctx.ui.notify(
-								`⚠ PorkiPi watchdog detected a reasoning loop (${loop.reason}). Press Esc to abort or Option+M to force-push.`,
+								`PorkiPi watchdog detected a reasoning loop (${loop.reason}). Press Esc to abort or Option+M to force-push.`,
 								"warning",
 							);
 						}
@@ -3294,6 +3717,11 @@ export default function porkipiExtension(pi: ExtensionAPI) {
 		flushPrewarmTelemetry(ctx);
 		const turnSucceeded = event.message.stopReason !== "aborted" && event.message.stopReason !== "error";
 		if (turnSucceeded) {
+			if (activeGoal?.status === "active" && extractedText) {
+				const turnDirectives = parseGoalDirectives(extractedText);
+				if (turnDirectives.artifact) turnGoalArtifacts.push(turnDirectives.artifact);
+				if (turnDirectives.note) turnGoalNotes.push(turnDirectives.note);
+			}
 			sawCompletedAssistantTurn = true;
 			retriedAbortedPrewarmCount = 0;
 			retryUnparkedPrewarmSource = undefined;
@@ -3606,6 +4034,7 @@ export default function porkipiExtension(pi: ExtensionAPI) {
 			if (activeGoal?.status === "active" && typeof rawArgs.command === "string") {
 				const rawCommand = rawArgs.command.trim();
 				const logPath = extractCommandLogPath(rawCommand);
+				const detachedCmd = isDetachedShellCommand(rawCommand);
 				const ref: GoalSubprocessRef = {
 					command: rawCommand.slice(0, 240),
 					toolName: "bash",
@@ -3613,11 +4042,12 @@ export default function porkipiExtension(pi: ExtensionAPI) {
 					startedAtMs: now,
 					updatedAtMs: now,
 					status: "running",
+					transientBash: !detachedCmd,
 				};
 				goalActiveToolRefs.set(event.toolCallId, { goalId: activeGoal.id, ref });
 				upsertGoalSubprocess(activeGoal, ref);
 				// Checkpoint immediately before entering potentially long external CLI waits (e.g. agy).
-				saveGoalCheckpoint();
+				saveGoalCheckpoint(ctx);
 			}
 			startToolProbeTimer();
 			scheduleWorkspaceRetrievalSync(ctx, { full: false, delayMs: 4500 });
@@ -3773,12 +4203,54 @@ export default function porkipiExtension(pi: ExtensionAPI) {
 		if (trackedGoalEntry) {
 			goalActiveToolRefs.delete(event.toolCallId);
 			const trackedGoalRef = trackedGoalEntry.ref;
-			const stillRunning = trackedGoalRef.pid !== undefined && isPidAlive(trackedGoalRef.pid);
-			trackedGoalRef.status = stillRunning ? "running" : "exited";
-			trackedGoalRef.updatedAtMs = Date.now();
+			const endNow = Date.now();
+			const detachedCmd = isDetachedShellCommand(trackedGoalRef.command);
+			if (detachedCmd && trackedGoalRef.pid === undefined) {
+				const resObj = event.result as { content?: Array<{ type?: string; text?: string }> } | undefined;
+				let outText = "";
+				if (resObj && Array.isArray(resObj.content)) {
+					for (const b of resObj.content) {
+						if (b?.type === "text" && typeof b.text === "string") {
+							outText += `${b.text}\n`;
+						}
+					}
+				}
+				const candidatePid = extractDetachedPidFromOutput(outText);
+				if (candidatePid !== undefined) {
+					const pidCheck = probeOsPidIdentity(candidatePid, { startedAtMs: trackedGoalRef.startedAtMs });
+					if (pidCheck.alive) {
+						trackedGoalRef.pid = candidatePid;
+						if (pidCheck.procStartTag) trackedGoalRef.procStartTag = pidCheck.procStartTag;
+					}
+				}
+			}
+			const pidInfo =
+				trackedGoalRef.pid !== undefined
+					? probeOsPidIdentity(trackedGoalRef.pid, {
+							expectedStartTag: trackedGoalRef.procStartTag,
+							startedAtMs: trackedGoalRef.startedAtMs,
+						})
+					: { alive: false };
+			const stillRunning = pidInfo.alive;
+			if (pidInfo.procStartTag) trackedGoalRef.procStartTag = pidInfo.procStartTag;
+			trackedGoalRef.status = stillRunning ? "running" : detachedCmd ? "unknown" : "exited";
+			trackedGoalRef.updatedAtMs = endNow;
 			if (activeGoal?.status === "active" && activeGoal.id === trackedGoalEntry.goalId) {
-				upsertGoalSubprocess(activeGoal, trackedGoalRef);
-				saveGoalCheckpoint();
+				if (!stillRunning && !detachedCmd && trackedGoalRef.transientBash) {
+					// Remove temporary crash-recovery entry for finished synchronous foreground bash commands.
+					activeGoal.pendingSubprocesses = activeGoal.pendingSubprocesses.filter(
+						(p) =>
+							!(
+								p.transientBash &&
+								p.command === trackedGoalRef.command &&
+								p.startedAtMs === trackedGoalRef.startedAtMs
+							),
+					);
+					activeGoal.updatedAtMs = endNow;
+				} else {
+					upsertGoalSubprocess(activeGoal, trackedGoalRef);
+				}
+				saveGoalCheckpoint(ctx);
 			}
 		}
 		const remaining = pickPrimaryActiveTool();
@@ -3981,7 +4453,9 @@ export default function porkipiExtension(pi: ExtensionAPI) {
 					midTaskAutoCompactResuming = false;
 					clearCompactionWidget(ctx);
 					const errorMessage = error instanceof Error ? error.message : String(error ?? "");
-					if (/cancel|abort/i.test(errorMessage)) {
+					const isUserCancelled =
+						!isRetryableNetworkError(error) && /^(?:auto-)?compaction cancelled$/i.test(errorMessage.trim());
+					if (isUserCancelled) {
 						if (activeGoal?.status === "active") {
 							pauseActiveGoal(ctx, "auto-compaction cancelled");
 						}
@@ -3993,8 +4467,11 @@ export default function porkipiExtension(pi: ExtensionAPI) {
 		} else {
 			midTaskAutoCompactResuming = false;
 		}
+		handleGoalAgentSettled(event, ctx, resumeAfterCompact && startedAutoCompact);
 		if (
 			!autoCompactInFlight &&
+			goalContinueTimer === undefined &&
+			goalVerifyInFlight === undefined &&
 			ctx.stageBackgroundCompaction &&
 			(!ctx.model?.cost || (ctx.model.cost.input === 0 && ctx.model.cost.output === 0)) &&
 			shouldTriggerBackgroundStage({
@@ -4047,7 +4524,13 @@ export default function porkipiExtension(pi: ExtensionAPI) {
 					});
 			}, 450);
 			if (typeof bgStageDebounceTimer.unref === "function") bgStageDebounceTimer.unref();
-		} else if (!hadCompletedTurn && !autoCompactInFlight && ctx.prewarmLivePrefix) {
+		} else if (
+			!hadCompletedTurn &&
+			!autoCompactInFlight &&
+			goalContinueTimer === undefined &&
+			goalVerifyInFlight === undefined &&
+			ctx.prewarmLivePrefix
+		) {
 			const retrySource =
 				retryUnparkedPrewarmSource ??
 				(pendingPrewarmCorrelation?.outcome === "aborted" &&
@@ -4075,7 +4558,6 @@ export default function porkipiExtension(pi: ExtensionAPI) {
 					});
 			}
 		}
-		handleGoalAgentSettled(event, ctx, resumeAfterCompact && startedAutoCompact);
 	});
 
 	// ── PorkiCoder Matrix Tool Renderers (Web Fetch & Brave Search) ──────────
@@ -5527,15 +6009,16 @@ export default function porkipiExtension(pi: ExtensionAPI) {
 				}
 				const probe = probeGoalSubprocesses(g.pendingSubprocesses, { baseDir: g.cwd });
 				g.pendingSubprocesses = probe.updated;
-				if (activeGoal?.id === g.id) saveGoalCheckpoint();
-				const elapsed = formatGoalDuration(Date.now() - g.createdAtMs);
+				if (activeGoal?.id === g.id) saveGoalCheckpoint(ctx);
+				const elapsed = formatGoalDuration(getGoalElapsedMs(g));
 				const budget = g.budgetMs > 0 ? formatGoalDuration(g.budgetMs) : "unlimited";
 				const lines = [
 					`GOAL ${g.id} [${g.status.toUpperCase()}]`,
 					`Objective: ${g.objective}`,
-					`Cycle: ${g.cycle}${g.maxCycles > 0 ? `/${g.maxCycles}` : ""} · Elapsed: ${elapsed} / ${budget} · Transient resets survived: ${g.transientErrorCount}`,
+					`Cycle: ${g.cycle}${g.maxCycles > 0 ? `/${g.maxCycles}` : ""} · Active elapsed: ${elapsed} / ${budget} · Transient resets survived: ${g.transientErrorCount}`,
 					`Checkpoint: ${getGoalStore().getPath(g.cwd)}`,
 				];
+				if (g.verifyCommand) lines.push(`Verify command: ${g.verifyCommand}`);
 				if (g.lastVerifiedArtifact) lines.push(`Last artifact: ${g.lastVerifiedArtifact}`);
 				if (g.lastProgressSummary) lines.push(`Last note: ${g.lastProgressSummary}`);
 				if (g.lastError) lines.push(`Last error: ${g.lastError}`);
@@ -5560,17 +6043,27 @@ export default function porkipiExtension(pi: ExtensionAPI) {
 				return;
 			}
 
+			const sid = currentSessionId || ctx.sessionManager.getSessionId();
+
 			if (sub === "pause") {
 				const g = loadCurrentGoal();
 				if (!g || g.status !== "active") {
 					ctx.ui.notify("No active goal to pause.", "info");
 					return;
 				}
+				if (isGoalOwnedByAnotherLiveProcess(g, sid)) {
+					ctx.ui.notify(
+						`Goal ${g.id} is actively owned by another live PorkiPi process (pid ${g.ownerPid}). Pause it in that terminal.`,
+						"warning",
+					);
+					return;
+				}
 				stopGoalTimers();
 				activeGoal = g;
+				pauseGoalClock(activeGoal, Date.now());
 				activeGoal.status = "paused";
 				syncGoalRetryPolicy(ctx);
-				saveGoalCheckpoint();
+				saveGoalCheckpoint(ctx);
 				mountGoalWidget(ctx);
 				recordWorklog("GOAL", `Paused goal ${activeGoal.id} at cycle ${activeGoal.cycle}`);
 				ctx.ui.notify(
@@ -5586,18 +6079,34 @@ export default function porkipiExtension(pi: ExtensionAPI) {
 					ctx.ui.notify("No goal checkpoint to stop.", "info");
 					return;
 				}
+				if (isGoalOwnedByAnotherLiveProcess(g, sid)) {
+					ctx.ui.notify(
+						`Goal ${g.id} is actively owned by another live PorkiPi process (pid ${g.ownerPid}). Stop it in that terminal.`,
+						"warning",
+					);
+					return;
+				}
 				stopGoalTimers();
 				goalActiveToolRefs.clear();
 				goalPausedForManualCompact = false;
 				goalDeferredPromptAfterCompact = undefined;
+				goalInterruptedWaitByUser = false;
+				const now = Date.now();
+				const probe = probeGoalSubprocesses(g.pendingSubprocesses, { nowMs: now, baseDir: g.cwd });
+				g.pendingSubprocesses = probe.updated;
 				activeGoal = g;
+				pauseGoalClock(activeGoal, now);
 				activeGoal.status = "cancelled";
-				activeGoal.updatedAtMs = Date.now();
 				syncGoalRetryPolicy(ctx);
-				saveGoalCheckpoint();
+				saveGoalCheckpoint(ctx);
 				clearGoalWidget(ctx);
-				recordWorklog("GOAL", `Cancelled goal ${activeGoal.id} at cycle ${activeGoal.cycle}`);
-				ctx.ui.notify(`Stopped goal ${activeGoal.id} at cycle ${activeGoal.cycle}.`, "info");
+				const runningPids = probe.active.map((p) => p.pid).filter((p): p is number => p !== undefined);
+				const pidWarning =
+					runningPids.length > 0
+						? ` Note: detached background PID(s) still running on host: ${runningPids.join(", ")}.`
+						: "";
+				recordWorklog("GOAL", `Cancelled goal ${activeGoal.id} at cycle ${activeGoal.cycle}${pidWarning}`);
+				ctx.ui.notify(`Stopped goal ${activeGoal.id} at cycle ${activeGoal.cycle}.${pidWarning}`, "info");
 				return;
 			}
 
@@ -5607,23 +6116,33 @@ export default function porkipiExtension(pi: ExtensionAPI) {
 					ctx.ui.notify("No active goal to complete.", "info");
 					return;
 				}
+				if (isGoalOwnedByAnotherLiveProcess(g, sid)) {
+					ctx.ui.notify(
+						`Goal ${g.id} is actively owned by another live PorkiPi process (pid ${g.ownerPid}). Complete it in that terminal.`,
+						"warning",
+					);
+					return;
+				}
 				const summary = trimmed.slice(parts[0].length).trim() || "Marked complete by user";
 				stopGoalTimers();
 				goalActiveToolRefs.clear();
 				goalPausedForManualCompact = false;
 				goalDeferredPromptAfterCompact = undefined;
+				goalInterruptedWaitByUser = false;
+				const now = Date.now();
 				activeGoal = g;
+				pauseGoalClock(activeGoal, now);
 				activeGoal.status = "completed";
 				activeGoal.lastProgressSummary = summary;
 				appendGoalCycle(activeGoal, {
 					cycle: activeGoal.cycle,
-					startedAtMs: goalTurnStartedAtMs || Date.now(),
-					endedAtMs: Date.now(),
+					startedAtMs: goalTurnStartedAtMs || now,
+					endedAtMs: now,
 					outcome: "completed",
 					summary,
 				});
 				syncGoalRetryPolicy(ctx);
-				saveGoalCheckpoint();
+				saveGoalCheckpoint(ctx);
 				clearGoalWidget(ctx);
 				recordWorklog("GOAL", `Completed goal ${activeGoal.id}: ${summary}`);
 				ctx.ui.notify(`Marked goal ${activeGoal.id} complete: ${summary}`, "info");
@@ -5636,7 +6155,19 @@ export default function porkipiExtension(pi: ExtensionAPI) {
 					ctx.ui.notify("No saved goal checkpoint found for this workspace.", "warning");
 					return;
 				}
-				const resumeRaw = trimmed.slice(parts[0].length).trim();
+				let resumeRaw = trimmed.slice(parts[0].length).trim();
+				let forceTakeover = false;
+				if (/^--force(?:\s+|$)/i.test(resumeRaw)) {
+					forceTakeover = true;
+					resumeRaw = resumeRaw.replace(/^--force(?:\s+|$)/i, "").trim();
+				}
+				if (!forceTakeover && isGoalOwnedByAnotherLiveProcess(g, sid)) {
+					ctx.ui.notify(
+						`Goal ${g.id} is actively owned by another live PorkiPi process (pid ${g.ownerPid}). Pass /goal resume --force to take over.`,
+						"warning",
+					);
+					return;
+				}
 				const resumeParsed = parseGoalResumeArgs(resumeRaw);
 				if (resumeParsed.error) {
 					ctx.ui.notify(resumeParsed.error, "warning");
@@ -5644,33 +6175,13 @@ export default function porkipiExtension(pi: ExtensionAPI) {
 				}
 				stopGoalTimers();
 				const now = Date.now();
-				const extensions: string[] = [];
-				if (resumeParsed.budgetMs !== undefined) {
-					g.budgetMs = resumeParsed.budgetMs === 0 ? 0 : now - g.createdAtMs + resumeParsed.budgetMs;
-					extensions.push(
-						resumeParsed.budgetMs === 0
-							? "budget unlimited"
-							: `budget +${formatGoalDuration(resumeParsed.budgetMs)}`,
-					);
-				} else if (g.budgetMs > 0 && now - g.createdAtMs >= g.budgetMs) {
-					g.budgetMs = now - g.createdAtMs + GOAL_DEFAULT_BUDGET_MS;
-					extensions.push(`auto-extended budget +${formatGoalDuration(GOAL_DEFAULT_BUDGET_MS)}`);
-				}
-				if (resumeParsed.maxCycles !== undefined) {
-					g.maxCycles =
-						resumeParsed.maxCycles === 0
-							? 0
-							: resumeParsed.maxCycles <= g.cycle
-								? g.cycle + resumeParsed.maxCycles
-								: resumeParsed.maxCycles;
-					extensions.push(g.maxCycles === 0 ? "cycles unlimited" : `max cycles ${g.maxCycles}`);
-				} else if (g.maxCycles > 0 && g.cycle >= g.maxCycles) {
-					g.maxCycles = g.cycle + GOAL_DEFAULT_MAX_CYCLES;
-					extensions.push(`auto-extended max cycles to ${g.maxCycles}`);
-				}
+				const extensions = autoExtendExhaustedGoalLimits(g, now, {
+					budgetMs: resumeParsed.budgetMs,
+					maxCycles: resumeParsed.maxCycles,
+				});
 				activeGoal = g;
-				activeGoal.status = "active";
-				activeGoal.sessionId = currentSessionId || ctx.sessionManager.getSessionId();
+				activateGoalClock(activeGoal, now);
+				activeGoal.sessionId = sid;
 				activeGoal.consecutiveTransientErrors = 0;
 				const probe = probeGoalSubprocesses(activeGoal.pendingSubprocesses, {
 					nowMs: now,
@@ -5678,17 +6189,18 @@ export default function porkipiExtension(pi: ExtensionAPI) {
 				});
 				activeGoal.pendingSubprocesses = probe.updated;
 				syncGoalRetryPolicy(ctx);
-				saveGoalCheckpoint();
+				saveGoalCheckpoint(ctx);
 				mountGoalWidget(ctx);
 				const extSuffix = extensions.length > 0 ? ` · ${extensions.join(", ")}` : "";
 				recordWorklog(
 					"GOAL",
 					`Resumed goal ${activeGoal.id} at cycle ${activeGoal.cycle} (${probe.active.length} running subprocesses${extSuffix})`,
 				);
-				const summary = probe.summaryLines.length > 0 ? probe.summaryLines.join("\n") : undefined;
+				const summary =
+					probe.activeOrRecentSummaryLines.length > 0 ? probe.activeOrRecentSummaryLines.join("\n") : undefined;
 				const prompt = resumeParsed.extraGuidance
 					? buildGoalForcePushPrompt(activeGoal, resumeParsed.extraGuidance, summary)
-					: buildGoalContinuePrompt(activeGoal, summary);
+					: buildGoalContinuePrompt(activeGoal, summary, now);
 				if (autoCompactInFlight || compactionLive.active) {
 					goalDeferredPromptAfterCompact = prompt;
 					ctx.ui.notify(
@@ -5706,6 +6218,14 @@ export default function porkipiExtension(pi: ExtensionAPI) {
 			}
 
 			// Start a new goal loop
+			const existing = ctx.cwd ? getGoalStore().load(ctx.cwd) : undefined;
+			if (existing && isGoalOwnedByAnotherLiveProcess(existing, sid)) {
+				ctx.ui.notify(
+					`Another live PorkiPi process (pid ${existing.ownerPid}) is running goal ${existing.id} in this workspace. Stop or pause it before starting a new goal.`,
+					"warning",
+				);
+				return;
+			}
 			const parsed = parseGoalStartArgs(trimmed);
 			if (parsed.error) {
 				ctx.ui.notify(parsed.error, "warning");
@@ -5719,16 +6239,17 @@ export default function porkipiExtension(pi: ExtensionAPI) {
 			goalActiveToolRefs.clear();
 			goalPausedForManualCompact = false;
 			goalDeferredPromptAfterCompact = undefined;
+			goalInterruptedWaitByUser = false;
 			activeGoal = createGoalCheckpoint({
 				cwd: ctx.cwd,
-				sessionId: currentSessionId || ctx.sessionManager.getSessionId(),
+				sessionId: sid,
 				objective: parsed.objective,
 				budgetMs: parsed.budgetMs,
 				maxCycles: parsed.maxCycles,
 				verifyCommand: parsed.verifyCommand,
 			});
 			syncGoalRetryPolicy(ctx);
-			saveGoalCheckpoint();
+			saveGoalCheckpoint(ctx);
 			mountGoalWidget(ctx);
 			const budgetLabel = parsed.budgetMs > 0 ? formatGoalDuration(parsed.budgetMs) : "unlimited";
 			recordWorklog("GOAL", `Started ${activeGoal.id} (budget=${budgetLabel}): ${activeGoal.objective}`);

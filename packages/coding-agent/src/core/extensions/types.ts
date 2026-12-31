@@ -442,6 +442,10 @@ export interface ExtensionContext {
 	getStagedCompactionStatus?(): StagedCompactionStatus;
 	/** Raise runtime retry floors for long-running sessions (e.g. Goal Mode), or pass undefined to clear. */
 	setRetryPolicyOverride?(override: SessionRetryPolicyOverride | undefined): void;
+	/** Whether the current turn abort was initiated internally by manual `/compact`. */
+	isAbortingForCompaction?(): boolean;
+	/** Omit any trailing errored turn and replace a trailing recovery/cycle user prompt before submitting `recoveryPrompt`. */
+	recoverFailedGoalTurn?(recoveryPrompt: string): Promise<boolean>;
 	/** Get the current effective system prompt. */
 	getSystemPrompt(): string;
 }
@@ -452,6 +456,8 @@ export interface SessionRetryPolicyOverride {
 	maxAgentDelayMs?: number;
 	providerMaxRetries?: number;
 	providerMaxRetryDelayMs?: number;
+	minTimeoutMs?: number;
+	jitter?: boolean;
 }
 
 /** Options for {@link ExtensionToolContext.executeTool}. */
@@ -2388,6 +2394,8 @@ export interface ExtensionContextActions {
 	prewarmLivePrefix?: (options?: LivePrewarmOptions) => Promise<boolean>;
 	getStagedCompactionStatus?: () => StagedCompactionStatus;
 	setRetryPolicyOverride?: (override: SessionRetryPolicyOverride | undefined) => void;
+	isAbortingForCompaction?: () => boolean;
+	recoverFailedGoalTurn?: (recoveryPrompt: string) => Promise<boolean>;
 	getSystemPrompt: () => string;
 	getSystemPromptOptions?: () => BuildSystemPromptOptions;
 	/** Backs `ExtensionToolContext.executeTool()`. Without it, nested calls fail. */

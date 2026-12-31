@@ -395,6 +395,8 @@ export class ExtensionRunner {
 		inFlight: false,
 	});
 	private setRetryPolicyOverrideFn: (override: SessionRetryPolicyOverride | undefined) => void = () => {};
+	private isAbortingForCompactionFn: () => boolean = () => false;
+	private recoverFailedGoalTurnFn: (recoveryPrompt: string) => Promise<boolean> = async () => false;
 	private getSystemPromptFn: () => string = () => "";
 	private getSystemPromptOptionsFn: () => BuildSystemPromptOptions = () =>
 		normalizeBuildSystemPromptOptions({ cwd: this.cwd });
@@ -480,6 +482,8 @@ export class ExtensionRunner {
 		this.getStagedCompactionStatusFn =
 			contextActions.getStagedCompactionStatus ?? (() => ({ staged: false, inFlight: false }));
 		this.setRetryPolicyOverrideFn = contextActions.setRetryPolicyOverride ?? (() => {});
+		this.isAbortingForCompactionFn = contextActions.isAbortingForCompaction ?? (() => false);
+		this.recoverFailedGoalTurnFn = contextActions.recoverFailedGoalTurn ?? (async () => false);
 		this.getSystemPromptFn = contextActions.getSystemPrompt;
 		this.getSystemPromptOptionsFn =
 			contextActions.getSystemPromptOptions ?? (() => normalizeBuildSystemPromptOptions({ cwd: this.cwd }));
@@ -1022,6 +1026,22 @@ export class ExtensionRunner {
 					return;
 				}
 				runner.setRetryPolicyOverrideFn(override);
+			},
+			isAbortingForCompaction: () => {
+				try {
+					runner.assertActive();
+				} catch {
+					return false;
+				}
+				return runner.isAbortingForCompactionFn();
+			},
+			recoverFailedGoalTurn: (recoveryPrompt) => {
+				try {
+					runner.assertActive();
+				} catch {
+					return Promise.resolve(false);
+				}
+				return runner.recoverFailedGoalTurnFn(recoveryPrompt);
 			},
 			getSystemPrompt: () => {
 				runner.assertActive();

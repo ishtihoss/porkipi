@@ -2548,6 +2548,8 @@ export class InteractiveMode {
 			prewarmLivePrefix: (options) => this.session.prewarmLivePrefix(options),
 			getStagedCompactionStatus: () => this.session.getStagedCompactionStatus(),
 			setRetryPolicyOverride: (override) => this.session.setRetryPolicyOverride(override),
+			isAbortingForCompaction: () => this.session.isAbortingForCompaction(),
+			recoverFailedGoalTurn: (recoveryPrompt) => this.session.recoverFailedGoalTurn(recoveryPrompt),
 			getSystemPrompt: () => this.session.systemPrompt,
 		});
 

@@ -43,6 +43,7 @@ export function extractFileOpsFromMessage(message: AgentMessage, fileOps: FileOp
 		return;
 	}
 	if (message.role !== "assistant") return;
+	if ("stopReason" in message && (message.stopReason === "error" || message.stopReason === "aborted")) return;
 	if (!("content" in message) || !Array.isArray(message.content)) return;
 
 	for (const block of message.content) {
@@ -198,7 +199,7 @@ export function serializeConversation(messages: Message[]): string {
 
 	for (let i = 0; i < messages.length; i++) {
 		const msg = messages[i];
-		if (msg.role !== "assistant") continue;
+		if (msg.role !== "assistant" || msg.stopReason === "error" || msg.stopReason === "aborted") continue;
 		for (const block of msg.content) {
 			if (block.type !== "toolCall") continue;
 			const args = (block.arguments ?? {}) as Record<string, unknown>;
@@ -231,6 +232,7 @@ export function serializeConversation(messages: Message[]): string {
 			const content = contentText(msg.content, "");
 			if (content) parts.push(`[User]: ${content}`);
 		} else if (msg.role === "assistant") {
+			if (msg.stopReason === "error" || msg.stopReason === "aborted") continue;
 			const toolCalls: string[] = [];
 
 			for (const block of msg.content) {

@@ -12,7 +12,15 @@ const RETRYABLE_NETWORK_ERROR_CODES = new Set([
 	"EPIPE",
 	"EAI_AGAIN",
 	"ENOTFOUND",
+	"EHOSTUNREACH",
+	"ENETUNREACH",
+	"ENETDOWN",
+	"EHOSTDOWN",
+	"EADDRNOTAVAIL",
 	"ERR_SOCKET_CLOSED",
+	"ERR_STREAM_PREMATURE_CLOSE",
+	"ERR_HTTP2_GOAWAY_SESSION",
+	"ERR_HTTP2_STREAM_CANCEL",
 	"UND_ERR_SOCKET",
 	"UND_ERR_CONNECT_TIMEOUT",
 	"UND_ERR_HEADERS_TIMEOUT",
@@ -21,7 +29,7 @@ const RETRYABLE_NETWORK_ERROR_CODES = new Set([
 ]);
 
 const RETRYABLE_NETWORK_ERROR_PATTERN =
-	/\b(?:ECONNRESET|ECONNREFUSED|ECONNABORTED|ETIMEDOUT|EPIPE|EAI_AGAIN|ENOTFOUND|ERR_SOCKET_CLOSED|UND_ERR_(?:SOCKET|CONNECT_TIMEOUT|HEADERS_TIMEOUT|BODY_TIMEOUT|CLOSED)|terminated)\b|fetch failed|socket hang up|other side closed|connection reset|connection refused|connection closed|reset before headers/i;
+	/\b(?:ECONNRESET|ECONNREFUSED|ECONNABORTED|ETIMEDOUT|EPIPE|EAI_AGAIN|ENOTFOUND|EHOSTUNREACH|ENETUNREACH|ENETDOWN|EHOSTDOWN|EADDRNOTAVAIL|ERR_SOCKET_CLOSED|ERR_STREAM_PREMATURE_CLOSE|ERR_HTTP2_GOAWAY_SESSION|ERR_HTTP2_STREAM_CANCEL|UND_ERR_(?:SOCKET|CONNECT_TIMEOUT|HEADERS_TIMEOUT|BODY_TIMEOUT|CLOSED)|terminated|goaway)\b|fetch failed|socket hang up|other side closed|premature close|web server is down|origin is unreachable|connection reset|connection refused|connection closed|reset before headers/i;
 
 function isAbortError(error: unknown): boolean {
 	return error instanceof Error && error.name === "AbortError";

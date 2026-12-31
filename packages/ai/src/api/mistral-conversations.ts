@@ -490,7 +490,12 @@ function parseMistralEvent(data: string): MistralCompletionEvent | typeof MISTRA
 	if (!data) return undefined;
 	if (data === "[DONE]") return MISTRAL_STREAM_DONE;
 
-	const parsed: unknown = JSON.parse(data);
+	let parsed: unknown;
+	try {
+		parsed = JSON.parse(data);
+	} catch (error) {
+		throw new Error(`Malformed SSE JSON in stream: ${error instanceof Error ? error.message : String(error)}`);
+	}
 	if (!isMistralRecord(parsed) || !Array.isArray(parsed.choices)) {
 		throw new Error("Invalid Mistral streaming event");
 	}

@@ -7,7 +7,7 @@ import type { ThinkingLevel } from "@earendil-works/pi-agent-core";
 
 export type WatchdogMode = "warn" | "auto" | "off";
 
-export const PORKIPI_VERSION = "0.1.8";
+export const PORKIPI_VERSION = "0.1.9";
 export const PORKIPI_GITHUB_RELEASES_API = "https://api.github.com/repos/ishtihoss/porkipi/releases/latest";
 
 /**
@@ -674,6 +674,13 @@ export function parsePsDescendants(psOutput: string, rootPid: number): Descendan
 
 	for (let i = 0; i < queue.length; i++) {
 		const { row, depth } = queue[i];
+		for (const child of childrenByParent.get(row.pid) ?? []) {
+			if (!visited.has(child.pid)) {
+				visited.add(child.pid);
+				queue.push({ row: child, depth: depth + 1 });
+			}
+		}
+		if (row.state.startsWith("Z")) continue;
 		count += 1;
 		totalCpu += row.cpu;
 		totalRssKb += row.rssKb;
@@ -683,13 +690,8 @@ export function parsePsDescendants(psOutput: string, rootPid: number): Descendan
 		if (!bestLeaf || score > bestLeaf.score) {
 			bestLeaf = { name: row.name, pid: row.pid, score };
 		}
-		for (const child of childrenByParent.get(row.pid) ?? []) {
-			if (!visited.has(child.pid)) {
-				visited.add(child.pid);
-				queue.push({ row: child, depth: depth + 1 });
-			}
-		}
 	}
+	if (count === 0) return undefined;
 
 	return {
 		leafName: bestLeaf?.name ?? "process",
@@ -1215,11 +1217,16 @@ export function parseSystemPromptFile(raw: string): SystemPromptOverride | undef
 	return normalizeSystemPromptOverride({ mode: "replace", text: cleaned.replace(/\n$/, "") });
 }
 
-/** Remove any previously appended PorkiPi `/system` custom-instructions block so re-applying is idempotent. */
+/** Remove any previously appended PorkiPi `/system` or `/goal` blocks so re-applying is idempotent. */
 export function stripAppendedSystemInstructions(prompt: string): string {
+	let cleaned = prompt;
+	const goalIdx = cleaned.indexOf("\n\n## Active PorkiPi Goal Mode\n");
+	if (goalIdx >= 0) {
+		cleaned = cleaned.slice(0, goalIdx);
+	}
 	const marker = `\n\n${SYSTEM_PROMPT_APPEND_HEADER}\n\n`;
-	const idx = prompt.indexOf(marker);
-	return idx >= 0 ? prompt.slice(0, idx) : prompt;
+	const idx = cleaned.indexOf(marker);
+	return idx >= 0 ? cleaned.slice(0, idx) : cleaned;
 }
 
 /**

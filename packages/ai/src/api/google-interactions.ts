@@ -456,7 +456,15 @@ async function* readSseEvents(body: ReadableStream<Uint8Array>): AsyncGenerator<
 			const { done, value } = await reader.read();
 			for (const { data } of done ? sse.end() : sse.push(value)) {
 				// Google sends `[DONE]` after `interaction.completed`.
-				if (data && data !== "[DONE]") yield JSON.parse(data) as SseEvent;
+				if (data && data !== "[DONE]") {
+					try {
+						yield JSON.parse(data) as SseEvent;
+					} catch (error) {
+						throw new Error(
+							`Malformed SSE JSON in stream: ${error instanceof Error ? error.message : String(error)}`,
+						);
+					}
+				}
 			}
 			if (done) break;
 		}

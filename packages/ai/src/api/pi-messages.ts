@@ -303,7 +303,15 @@ async function* readPiMessagesEvents(stream: ReadableStream<Uint8Array>): AsyncG
 
 			for (const { data } of events) {
 				const text = data.trim();
-				const event = text && text !== "[DONE]" ? (JSON.parse(text) as PiMessagesEvent | null) : undefined;
+				if (!text || text === "[DONE]") continue;
+				let event: PiMessagesEvent | null;
+				try {
+					event = JSON.parse(text) as PiMessagesEvent | null;
+				} catch (error) {
+					throw new Error(
+						`Malformed SSE JSON in stream: ${error instanceof Error ? error.message : String(error)}`,
+					);
+				}
 				if (event) {
 					yield event;
 				}
@@ -370,9 +378,15 @@ export const stream: StreamFunction<"pi-messages", PiMessagesOptions> = (
 				url.searchParams.set("debug", "1");
 			}
 
+			const sanitizedMessages = context.messages.filter(
+				(msg) => !(msg.role === "assistant" && (msg.stopReason === "error" || msg.stopReason === "aborted")),
+			);
 			let payload: unknown = {
 				model: model.id,
-				context,
+				context:
+					sanitizedMessages.length === context.messages.length
+						? context
+						: { ...context, messages: sanitizedMessages },
 				options: {
 					temperature: options?.temperature,
 					maxTokens: options?.maxTokens,

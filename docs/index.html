@@ -1,0 +1,534 @@
+<!DOCTYPE html>
+<html lang="en" data-theme="porkipi">
+<head>
+	<meta charset="UTF-8">
+	<meta name="viewport" content="width=device-width, initial-scale=1.0">
+	<title>PorkiPi: Zero-Pause Local Coding Agent for Unified-Memory Blackwell</title>
+	<meta name="description" content="PorkiPi is a local-first, glass-box terminal coding agent built for Lenovo ThinkStation PGX / NVIDIA DGX Spark (GB10), desktop Blackwell GPUs, and Apple Silicon: 0.01 ms KV-fork compaction cutover, live Roofline and NVFP4 KV telemetry, and hardened /goal mode.">
+	<link rel="canonical" href="https://ishtihoss.github.io/porkipi/">
+	<link rel="icon" type="image/png" href="assets/porkipi-logo@256.png">
+	<meta property="og:type" content="website">
+	<meta property="og:url" content="https://ishtihoss.github.io/porkipi/">
+	<meta property="og:title" content="PorkiPi: Zero-Pause Local Coding Agent for Unified-Memory Blackwell">
+	<meta property="og:description" content="0.01 ms KV-fork compaction cutover, 0.40 s Turn-1 TTFT, 238.7 GB/s sm_121a decode, live LLM X-Ray HUD, and hardened multi-hour /goal mode.">
+	<meta property="og:image" content="https://ishtihoss.github.io/porkipi/assets/hud-gpu-compacting-bash.png">
+	<meta name="twitter:card" content="summary_large_image">
+	<meta name="twitter:title" content="PorkiPi: Zero-Pause Local Coding Agent">
+	<meta name="twitter:description" content="Local-first glass-box terminal coding agent for NVIDIA GB10, Blackwell, and Apple Silicon workstations.">
+	<meta name="twitter:image" content="https://ishtihoss.github.io/porkipi/assets/hud-gpu-compacting-bash.png">
+	<link rel="stylesheet" href="site.css">
+	<script type="application/ld+json">
+	{
+		"@context": "https://schema.org",
+		"@type": "SoftwareApplication",
+		"name": "PorkiPi",
+		"url": "https://ishtihoss.github.io/porkipi/",
+		"codeRepository": "https://github.com/ishtihoss/porkipi",
+		"applicationCategory": "DeveloperApplication",
+		"operatingSystem": "macOS, Linux",
+		"license": "https://opensource.org/licenses/MIT",
+		"description": "Local-first, glass-box terminal coding agent with zero-pause KV-fork context compaction, live GPU silicon physics telemetry, and hardened long-horizon /goal mode.",
+		"author": {
+			"@type": "Organization",
+			"name": "Forge Analytics & Systems Inc.",
+			"url": "https://porkicoder.com",
+			"memberOf": {
+				"@type": "ProgramMembership",
+				"programName": "NVIDIA Inception program",
+				"hostingOrganization": {
+					"@type": "Organization",
+					"name": "NVIDIA Corporation",
+					"url": "https://www.nvidia.com/en-us/startups/"
+				}
+			}
+		}
+	}
+	</script>
+</head>
+<body>
+	<header class="site-header">
+		<div class="container nav-inner">
+			<a class="brand" href="#top" aria-label="PorkiPi home">
+				<img src="assets/porkipi-logo@256.png" alt="PorkiPi logo" width="34" height="34">
+				<span>PORKIPI</span>
+				<span class="brand-pill">MIT</span>
+			</a>
+			<nav class="nav-links" aria-label="Primary">
+				<a href="#hud">X-Ray HUD</a>
+				<a href="#architecture">Architecture</a>
+				<a href="#benchmarks">GB10 Benchmarks</a>
+				<a href="#stack">Reference Stack</a>
+				<a href="#install">Install</a>
+			</nav>
+			<div class="nav-actions">
+				<button type="button" class="theme-toggle" id="themeToggle" aria-label="Toggle PorkiPi and Matrix theme">
+					<span class="theme-dot" aria-hidden="true"></span>
+					<span id="themeLabel">Theme: PorkiPi</span>
+				</button>
+				<a class="btn btn-primary btn-sm" href="https://github.com/ishtihoss/porkipi">GitHub</a>
+			</div>
+		</div>
+	</header>
+
+	<main id="top">
+		<section class="hero">
+			<div class="container">
+				<div class="hero-logo-wrap">
+					<img class="hero-logo" src="assets/porkipi-logo.png" alt="PorkiPi cybernetic pig logo" width="88" height="88">
+				</div>
+				<div>
+					<span class="hero-kicker">Local-First Glass-Box Coding Agent</span>
+				</div>
+				<h1>Zero-pause local coding agents on <span class="accent-text">desktop silicon</span></h1>
+				<p class="hero-sub">
+					Built for Lenovo ThinkStation PGX / NVIDIA DGX Spark (GB10), desktop Blackwell GPUs, and Apple Silicon workstations. Run 150k-262k-token sessions with 0.01 ms context compaction cutover, live Roofline and NVFP4 KV telemetry, and crash-resilient multi-hour <code>/goal</code> loops.
+				</p>
+				<div class="hero-cta">
+					<a class="btn btn-primary" href="#install">Quick Install</a>
+					<a class="btn btn-secondary" href="https://github.com/ishtihoss/porkipi">View Repository</a>
+					<a class="btn btn-secondary" href="https://github.com/ishtihoss/porkipi/blob/main/docs/GB10-QUICKSTART.md">GB10 Quickstart</a>
+				</div>
+				<p class="hero-meta">
+					<span>MIT Open Source</span>
+					<span class="meta-sep" aria-hidden="true"></span>
+					<span>Fork of earendil-works/pi</span>
+					<span class="meta-sep" aria-hidden="true"></span>
+					<span>Node.js &ge; 22.19</span>
+					<span class="meta-sep" aria-hidden="true"></span>
+					<span>Any OpenAI-compatible local or cloud model</span>
+				</p>
+
+				<a class="hero-inception" href="https://www.nvidia.com/en-us/startups/" target="_blank" rel="noopener noreferrer" aria-label="NVIDIA Inception Program membership">
+					<img
+						src="assets/nvidia-inception-program-badge-rgb-for-screen.svg"
+						alt="NVIDIA Inception Program"
+						class="hero-inception-badge"
+						width="136"
+						height="59"
+						decoding="async"
+					>
+					<div class="hero-inception-copy">
+						<span class="hero-inception-kicker">NVIDIA Inception Program</span>
+						<span class="hero-inception-text">Forge Analytics &amp; Systems Inc. is a member of the NVIDIA Inception program.</span>
+					</div>
+				</a>
+
+				<div class="stats-grid" aria-label="NVIDIA GB10 measured benchmarks">
+					<div class="stat-card">
+						<div class="stat-value mint">0.01 ms</div>
+						<div class="stat-label">Compaction cutover</div>
+						<div class="stat-detail">vs 87.65 s cold /compact freeze</div>
+					</div>
+					<div class="stat-card">
+						<div class="stat-value accent">0.40 s</div>
+						<div class="stat-label">Post-compact Turn-1 TTFT</div>
+						<div class="stat-detail">98.6% KV hit (15-23x faster)</div>
+					</div>
+					<div class="stat-card">
+						<div class="stat-value amber">238.7 GB/s</div>
+						<div class="stat-label">sm_121a W8A16 decode</div>
+						<div class="stat-detail">99.8% peak GB10 LPDDR5X</div>
+					</div>
+					<div class="stat-card">
+						<div class="stat-value">40 / 40</div>
+						<div class="stat-label">Planted needle recall</div>
+						<div class="stat-detail">0/100 think or tool-call leaks</div>
+					</div>
+				</div>
+			</div>
+		</section>
+
+		<section class="section" id="hud">
+			<div class="container">
+				<div class="section-head">
+					<div class="section-kicker">Live LLM X-Ray HUD</div>
+					<h2>See what is actually happening on silicon every turn</h2>
+					<p class="section-desc">
+						Instead of hiding local inference behind a spinning dot, PorkiPi measures and narrates prefill roofline compute, LPDDR5X memory bandwidth, hybrid full/SWA KV RAM, DFlash-2 draft acceptance, and background GPU compaction while your bash commands run.
+					</p>
+				</div>
+
+				<div class="hud-tabs" role="tablist" aria-label="HUD screenshots">
+					<button type="button" class="hud-tab is-active" role="tab" aria-selected="true"
+						data-src="assets/hud-gpu-compacting-bash.png"
+						data-title="porkipi // tool-downtime KV-fork compaction"
+						data-caption="Starts background KV-fork compaction at 45% context during bash/build waits (55% idle), parking dual NVFP4 branches in 12 GiB unified RAM for a 0.01 ms swap at 70%.">
+						01. GPU Compacting While Bash Runs
+					</button>
+					<button type="button" class="hud-tab" role="tab" aria-selected="false"
+						data-src="assets/hud-math-xray.png"
+						data-title="porkipi // /explain math &amp; silicon X-Ray"
+						data-caption="Live Roofline GB/s bandwidth utilization, exact 2*L*H_kv*d*N*b hybrid KV math, DFlash-2 geometric acceptance alpha, BPE chars/tok, and GPU softmax entropy (H, H2).">
+						02. Math &amp; Silicon X-Ray
+					</button>
+					<button type="button" class="hud-tab" role="tab" aria-selected="false"
+						data-src="assets/hud-worklog-live.png"
+						data-title="porkipi // /worklog &amp; live process heartbeat"
+						data-caption="Chronological HH:MM:SS log of every Prefill, Think, Stream, Tool, Turn, and Compaction event with 1 MB gzip rotation and live child-process CPU/RSS tracking.">
+						03. Worklog &amp; Process Heartbeat
+					</button>
+					<button type="button" class="hud-tab" role="tab" aria-selected="false"
+						data-src="assets/hud-compact-and-system.png"
+						data-title="porkipi // /compact progress &amp; /system prompt X-Ray"
+						data-caption="Live multi-stage fallback compaction bar alongside the interactive /system prompt editor that preserves bit-exact KV prefix caching across compaction forks.">
+						04. Compaction &amp; /system X-Ray
+					</button>
+				</div>
+
+				<div class="hud-stage">
+					<div class="hud-chrome">
+						<span class="chrome-dots" aria-hidden="true"><span></span><span></span><span></span></span>
+						<span id="hudTitle">porkipi // tool-downtime KV-fork compaction</span>
+						<span class="mono">GB10 sm_121a</span>
+					</div>
+					<button type="button" class="hud-img-btn" id="hudZoomBtn" aria-label="Open full-resolution HUD screenshot">
+						<img id="hudImg" src="assets/hud-gpu-compacting-bash.png" alt="PorkiPi HUD showing GPU compacting while bash runs" width="1879" height="942">
+					</button>
+					<div class="hud-caption">
+						<span id="hudCaption">Starts background KV-fork compaction at 45% context during bash/build waits (55% idle), parking dual NVFP4 branches in 12 GiB unified RAM for a 0.01 ms swap at 70%.</span>
+						<span class="hud-zoom-hint">Click image to zoom</span>
+					</div>
+				</div>
+			</div>
+		</section>
+
+		<section class="section" id="architecture">
+			<div class="container">
+				<div class="section-head">
+					<div class="section-kicker">Architecture</div>
+					<h2>Co-designed with the inference engine and memory hierarchy</h2>
+					<p class="section-desc">
+						Standard coding CLIs flatten conversation turns and mutate token ~15 during compaction, blowing away 100% of local KV state. PorkiPi treats unified-memory Blackwell and Apple Silicon as first-class systems targets.
+					</p>
+				</div>
+
+				<div class="cards-grid">
+					<article class="card">
+						<span class="card-tag">Zero-Pause Compaction</span>
+						<h3>Header-Invariant Dual-Branch NVFP4 KV Forking</h3>
+						<p>On a 128 GB NVIDIA GB10 running a 30B hybrid-attention model with 4-bit NVFP4 KV cache, an entire 170k-token branch uses only ~665 MiB.</p>
+						<ul>
+							<li><strong>Tool-downtime staging:</strong> starts background KV-forking at 45% during local <code>bash</code> / build waits and 55% while idle.</li>
+							<li><strong>128-token chunked preemption:</strong> releases the GPU in <strong>0.18 ms median</strong> on keystroke or tool exit with 100% live KV preserved.</li>
+							<li><strong>Instant cutover:</strong> hitting 70% auto-compact swaps to the pre-warmed branch in <strong>0.01 ms</strong>.</li>
+						</ul>
+					</article>
+
+					<article class="card">
+						<span class="card-tag accent">Autonomous Reliability</span>
+						<h3>Hardened Multi-Hour <code>/goal</code> Mode</h3>
+						<p>Built for long-horizon engineering loops that monitor training runs, render pipelines, or child agents over hours without dying on stale sockets.</p>
+						<ul>
+							<li><strong>Bare socket retry survival:</strong> retries transient <code>ECONNRESET</code>, <code>fetch failed</code>, and undici keep-alive drops with bounded exponential backoff.</li>
+							<li><strong>Disk checkpoints &amp; PID re-attach:</strong> persists atomic checkpoints per workspace and polls detached subprocess PIDs/logs with the model connection closed.</li>
+							<li><strong><code>Option+M</code> steering:</strong> force-push mid-flight instructions without losing the active goal ID, cycle count, or verified artifacts.</li>
+						</ul>
+					</article>
+
+					<article class="card">
+						<span class="card-tag lavender">Silicon Physics</span>
+						<h3>Live Glass-Box Systems Instrument</h3>
+						<p>Every assistant turn opens up the real math running on your workstation GPU rather than abstract tokens-per-second averages.</p>
+						<ul>
+							<li><strong>Roofline telemetry:</strong> prefill Tensor Core TFLOP/s vs LPDDR5X decode bandwidth utilization.</li>
+							<li><strong>Lossless DFlash-2 + Dual-BPE sync:</strong> live acceptance <code>alpha</code>, per-slot survival, and <strong>86.92 tok/s</strong> JSON file writes.</li>
+							<li><strong>Uncertainty &amp; BPE density:</strong> real <code>chars/tok</code>, token confidence, Shannon surprisal <code>H</code>, and Renyi-2 collision entropy <code>H2</code>.</li>
+						</ul>
+					</article>
+
+					<article class="card">
+						<span class="card-tag amber">Open Ecosystem</span>
+						<h3>Open Compaction Protocol &amp; Any Provider</h3>
+						<p>Tuned out of the box for GB10 and <code>mengine</code>, while remaining lightweight and standalone for any local or cloud model.</p>
+						<ul>
+							<li><strong>Auto-detects any endpoint:</strong> works with <code>mengine</code>, <code>mlx-lm</code>, <code>SGLang</code>, <code>vLLM</code>, <code>llama.cpp</code>, <code>Ollama</code>, and cloud APIs.</li>
+							<li><strong>Dual themes built in:</strong> starts on the obsidian/periwinkle <code>porkipi</code> theme with classic green <code>matrix</code> selectable in <code>/settings</code>.</li>
+							<li><strong>Immutable releases:</strong> atomic symlink upgrades never crash already-open terminal tabs.</li>
+						</ul>
+					</article>
+				</div>
+			</div>
+		</section>
+
+		<section class="section" id="benchmarks">
+			<div class="container">
+				<div class="section-head">
+					<div class="section-kicker">Empirical Measurements</div>
+					<h2>NVIDIA GB10 Benchmarks &amp; Open Working Papers</h2>
+					<p class="section-desc">
+						Measured across 10 real 147k-179k-token coding sessions, 40 planted needle-recall probes, and 20 live typing-interrupt trials on 1x NVIDIA GB10 (<code>sm_121a</code>, 128 GiB unified LPDDR5X) running <code>Muse-Glimmer-1.5-30B-Unbound-FP8</code> with 4-bit NVFP4 KV cache.
+					</p>
+				</div>
+
+				<div class="table-wrap">
+					<table>
+						<thead>
+							<tr>
+								<th>Stage / Metric</th>
+								<th>Standard Cold /compact</th>
+								<th>PorkiPi Zero-Pause KV-Fork (GB10)</th>
+								<th>Result</th>
+							</tr>
+						</thead>
+						<tbody>
+							<tr>
+								<td><strong>Compaction Freeze (UX Wait)</strong></td>
+								<td><code>87.65 s</code> (0.0% KV reuse)</td>
+								<td><strong><code>0.01 ms</code> cutover</strong> (<code>22.15 s</code> async background fork at 99.8% KV reuse)</td>
+								<td><span class="win-pill">Zero visible stall</span></td>
+							</tr>
+							<tr>
+								<td><strong>Post-Compaction Turn-1 TTFT</strong></td>
+								<td><code>9.31 s</code> (0.0% KV reuse)</td>
+								<td><strong><code>0.40 s</code> server / <code>0.62 s</code> LAN</strong> (98.6% KV hit)</td>
+								<td><span class="win-pill">15-23x faster</span></td>
+							</tr>
+							<tr>
+								<td><strong>Summary Quality &amp; Hygiene</strong></td>
+								<td>Cold full-prompt flatten</td>
+								<td><strong>40/40 needle recall</strong> &middot; <strong>0/100</strong> <code>&lt;think&gt;</code> or tool-call leaks</td>
+								<td><span class="win-pill">Header-invariant lock</span></td>
+							</tr>
+							<tr>
+								<td><strong>Typing / Tool-Exit Preemption</strong></td>
+								<td>Blocks until finish</td>
+								<td><strong><code>0.18 ms</code> median release</strong> (666.3 ms max) &middot; 100.0% live 167k KV kept</td>
+								<td><span class="win-pill">0/20 socket errors</span></td>
+							</tr>
+							<tr>
+								<td><strong>JSON Tool-Call Write Speed</strong></td>
+								<td><code>63.8 tok/s</code> baseline</td>
+								<td><strong><code>86.92 tok/s</code> (+36.3%)</strong> &middot; <code>48.01 tok/s</code> (+12.8%) interactive code</td>
+								<td><span class="win-pill">Lossless KS p=0.983</span></td>
+							</tr>
+							<tr>
+								<td><strong>Blackwell sm_121a Kernels</strong></td>
+								<td>Generic FP8 path</td>
+								<td><strong><code>238.7 GB/s</code> W8A16 decode</strong> (99.8% peak) &middot; <strong><code>105 TFLOP/s</code> W8A8 prefill</strong></td>
+								<td><span class="win-pill">Apache-2.0 CUDA</span></td>
+							</tr>
+						</tbody>
+					</table>
+				</div>
+
+				<div class="papers-grid">
+					<a class="paper-card" href="https://ishti.dev/papers/zero-pause-kv-fork-compaction/" target="_blank" rel="noopener noreferrer">
+						<div class="paper-id">WORKING PAPER &middot; WP-2026-12B</div>
+						<div class="paper-title">Zero-Pause Context Compaction in Agentic Coding CLIs</div>
+						<p class="paper-desc">Header-invariant KV forking, dual-branch NVFP4 pre-warming, 2048-token SWA ring rewind, 128-token chunked preemption, and Dual-BPE workspace retrieval.</p>
+					</a>
+					<a class="paper-card" href="https://ishti.dev/papers/dflash2-nvfp4-qat/" target="_blank" rel="noopener noreferrer">
+						<div class="paper-id">WORKING PAPER &middot; WP-2026-12</div>
+						<div class="paper-title">DFlash-2 NVFP4 QAT &amp; Zero-Bias 32-Node Tree Verification</div>
+						<p class="paper-desc">Quantization-aware distillation (1.84 GiB W4A16_NVFP4 drafter) and lossless tree-speculative decoding on NVIDIA GB10.</p>
+					</a>
+				</div>
+			</div>
+		</section>
+
+		<section class="section" id="stack">
+			<div class="container">
+				<div class="section-head">
+					<div class="section-kicker">Open-Source Reference Stack</div>
+					<h2>Blackwell CUDA Kernels, Serving Engine &amp; Models</h2>
+					<p class="section-desc">
+						Every layer of the GB10 / RTX 5090 reference stack is open-source and reproducible.
+					</p>
+				</div>
+
+				<div class="table-wrap">
+					<table>
+						<thead>
+							<tr>
+								<th>Component</th>
+								<th>Artifact</th>
+								<th>License</th>
+								<th>Role</th>
+							</tr>
+						</thead>
+						<tbody>
+							<tr>
+								<td><strong>Blackwell CUDA Kernels</strong></td>
+								<td><a href="https://huggingface.co/porkr/gb10-fp8-blackwell-kernels" target="_blank" rel="noopener noreferrer">porkr/gb10-fp8-blackwell-kernels</a></td>
+								<td><code>Apache-2.0</code></td>
+								<td>Custom <code>sm_121a</code>/<code>sm_120a</code> W8A16 decode (238.7 GB/s), fused SwiGLU-in-MMA, and 105 TFLOP/s W8A8 prefill.</td>
+							</tr>
+							<tr>
+								<td><strong>Inference Engine</strong></td>
+								<td><a href="https://github.com/satellitedown/mengine" target="_blank" rel="noopener noreferrer">satellitedown/mengine</a></td>
+								<td><code>Apache-2.0</code></td>
+								<td>C++20/CUDA serving engine with NVFP4 KV cache, dual-branch unified-RAM parking, chunked preemption, and DFlash-2 verification.</td>
+							</tr>
+							<tr>
+								<td><strong>Base Model</strong></td>
+								<td><a href="https://huggingface.co/meta-models/Muse-Glimmer-1.5-30B" target="_blank" rel="noopener noreferrer">meta-models/Muse-Glimmer-1.5-30B</a></td>
+								<td><code>Apache-2.0</code></td>
+								<td>30B hybrid-attention (13 full + 39 SWA) reasoning and coding model.</td>
+							</tr>
+							<tr>
+								<td><strong>NVFP4 QAT Drafter</strong></td>
+								<td><a href="https://huggingface.co/porkr/Muse-Glimmer-1.5-30B-Unbound-NVFP4-assistant" target="_blank" rel="noopener noreferrer">porkr/Muse-Glimmer-1.5-30B-Unbound-NVFP4-assistant</a></td>
+								<td><code>Apache-2.0</code></td>
+								<td>1.84 GiB W4A16_NVFP4 distilled drafter + BF16 bilinear selector (<a href="https://github.com/ishtihoss/unbound-dflash2-qat" target="_blank" rel="noopener noreferrer">QAT source</a>).</td>
+							</tr>
+							<tr>
+								<td><strong>Telemetry Patch</strong></td>
+								<td><a href="https://github.com/ishtihoss/porkipi/blob/main/docs/patches/mengine-telemetry.patch" target="_blank" rel="noopener noreferrer">docs/patches/mengine-telemetry.patch</a></td>
+								<td><code>Apache-2.0</code></td>
+								<td>Exposes live <code>accepted_per_position</code>, exact weight bytes, KV format, and GPU softmax entropy in SSE timings.</td>
+							</tr>
+						</tbody>
+					</table>
+				</div>
+			</div>
+		</section>
+
+		<section class="section" id="install">
+			<div class="container">
+				<div class="section-head">
+					<div class="section-kicker">Get Started</div>
+					<h2>Install PorkiPi in under a minute</h2>
+					<p class="section-desc">
+						Installs as an isolated <code>porkipi</code> binary with immutable release directories, so upgrading never breaks open terminal tabs or overwrites stock <code>pi</code>.
+					</p>
+				</div>
+
+				<div class="install-grid">
+					<div class="code-card">
+						<div class="code-head">
+							<span>Shell &middot; macOS / Linux (Node.js &ge; 22.19)</span>
+							<button type="button" class="copy-btn" id="copyInstallBtn">Copy</button>
+						</div>
+						<pre><code id="installCmd">git clone https://github.com/ishtihoss/porkipi.git
+cd porkipi
+npm ci --ignore-scripts
+npm run build
+node scripts/install-porkipi-release.mjs
+porkipi</code></pre>
+					</div>
+
+					<div class="install-notes">
+						<h3>Key Commands Inside PorkiPi</h3>
+						<ul>
+							<li><code>/explain</code> (<code>/xray</code>): 9-tab live LLM X-Ray (Worklog, Turn, KV, Speed, DFlash, Think, Context, Compact, Math).</li>
+							<li><code>/goal [--budget 4h] &lt;objective&gt;</code>: multi-hour autonomous runs with disk checkpoints, <code>ECONNRESET</code> recovery, and subprocess re-attach.</li>
+							<li><code>/compact</code> &amp; <code>/prune</code>: instant staged swap or per-turn weight pruning.</li>
+							<li><code>/system</code>: inspect and customize the fixed KV-cached system prompt.</li>
+							<li><code>/settings</code>: switch anytime between the default <code>porkipi</code> theme and classic <code>matrix</code>.</li>
+							<li><code>Option+M</code>: force-push steering mid-turn without dropping an active goal.</li>
+						</ul>
+					</div>
+				</div>
+			</div>
+		</section>
+	</main>
+
+	<footer class="site-footer">
+		<div class="container">
+			<div class="footer-top">
+				<a class="brand" href="#top">
+					<img src="assets/porkipi-logo@256.png" alt="PorkiPi logo" width="32" height="32">
+					<span>PORKIPI</span>
+				</a>
+				<div class="footer-links">
+					<a href="https://github.com/ishtihoss/porkipi">GitHub</a>
+					<a href="https://github.com/ishtihoss/porkipi/releases">Releases</a>
+					<a href="https://github.com/ishtihoss/porkipi/blob/main/docs/GB10-QUICKSTART.md">GB10 Quickstart</a>
+					<a href="https://porkicoder.com">PorkiCoder</a>
+					<a href="https://ishti.dev">ishti.dev</a>
+					<a href="https://huggingface.co/porkr">Hugging Face</a>
+					<a href="https://github.com/ishtihoss/porkipi/blob/main/LICENSE">MIT License</a>
+				</div>
+			</div>
+
+			<div class="footer-inception">
+				<a href="https://www.nvidia.com/en-us/startups/" target="_blank" rel="noopener noreferrer" aria-label="NVIDIA Inception Program">
+					<img src="assets/nvidia-inception-program-badge-rgb-for-screen.svg" alt="NVIDIA Inception Program" width="120" height="52" loading="lazy">
+				</a>
+				<div class="hero-inception-copy">
+					<span class="hero-inception-kicker">NVIDIA Inception Program</span>
+					<span class="hero-inception-text">Forge Analytics &amp; Systems Inc. is a member of the NVIDIA Inception program.</span>
+				</div>
+			</div>
+
+			<div class="footer-legal">
+				<p>&copy; 2026 Forge Analytics &amp; Systems Inc. (Toronto, ON, Canada) &middot; Fork of <a href="https://github.com/earendil-works/pi">earendil-works/pi</a> (MIT) &middot; <a href="mailto:ishti@porkicoder.com">ishti@porkicoder.com</a></p>
+				<p>NVIDIA, the NVIDIA logo, and NVIDIA Inception are trademarks and/or registered trademarks of NVIDIA Corporation in the U.S. and other countries.</p>
+			</div>
+		</div>
+	</footer>
+
+	<div class="lightbox" id="lightbox" role="dialog" aria-modal="true" aria-label="Enlarged HUD screenshot">
+		<img id="lightboxImg" src="" alt="">
+	</div>
+
+	<script>
+		(() => {
+			const root = document.documentElement;
+			const themeToggle = document.getElementById("themeToggle");
+			const themeLabel = document.getElementById("themeLabel");
+			const savedTheme = localStorage.getItem("porkipi-site-theme");
+			if (savedTheme === "matrix" || savedTheme === "porkipi") {
+				root.setAttribute("data-theme", savedTheme);
+			}
+			const syncThemeLabel = () => {
+				const current = root.getAttribute("data-theme") || "porkipi";
+				themeLabel.textContent = current === "matrix" ? "Theme: Matrix" : "Theme: PorkiPi";
+			};
+			syncThemeLabel();
+			themeToggle.addEventListener("click", () => {
+				const next = root.getAttribute("data-theme") === "matrix" ? "porkipi" : "matrix";
+				root.setAttribute("data-theme", next);
+				localStorage.setItem("porkipi-site-theme", next);
+				syncThemeLabel();
+			});
+
+			const tabs = document.querySelectorAll(".hud-tab");
+			const hudImg = document.getElementById("hudImg");
+			const hudTitle = document.getElementById("hudTitle");
+			const hudCaption = document.getElementById("hudCaption");
+			tabs.forEach((tab) => {
+				tab.addEventListener("click", () => {
+					tabs.forEach((t) => {
+						t.classList.remove("is-active");
+						t.setAttribute("aria-selected", "false");
+					});
+					tab.classList.add("is-active");
+					tab.setAttribute("aria-selected", "true");
+					hudImg.src = tab.dataset.src;
+					hudImg.alt = tab.textContent.trim();
+					hudTitle.textContent = tab.dataset.title;
+					hudCaption.textContent = tab.dataset.caption;
+				});
+			});
+
+			const lightbox = document.getElementById("lightbox");
+			const lightboxImg = document.getElementById("lightboxImg");
+			document.getElementById("hudZoomBtn").addEventListener("click", () => {
+				lightboxImg.src = hudImg.src;
+				lightboxImg.alt = hudImg.alt;
+				lightbox.classList.add("is-open");
+			});
+			const closeLightbox = () => lightbox.classList.remove("is-open");
+			lightbox.addEventListener("click", closeLightbox);
+			document.addEventListener("keydown", (e) => {
+				if (e.key === "Escape") closeLightbox();
+			});
+
+			const copyBtn = document.getElementById("copyInstallBtn");
+			const installCmd = document.getElementById("installCmd");
+			copyBtn.addEventListener("click", async () => {
+				try {
+					await navigator.clipboard.writeText(installCmd.textContent);
+					copyBtn.textContent = "Copied";
+					setTimeout(() => {
+						copyBtn.textContent = "Copy";
+					}, 1600);
+				} catch {
+					copyBtn.textContent = "Select & Copy";
+				}
+			});
+		})();
+	</script>
+</body>
+</html>

@@ -1,8 +1,14 @@
 <div align="center">
 
+<a href="https://ishtihoss.github.io/porkipi/">
+  <img src="docs/assets/porkipi-logo@256.png" alt="PorkiPi Logo" width="112" />
+</a>
+
 # PORKIPI
 
 **A local-first, glass-box terminal coding agent built to make local models genuinely usable on consumer devices like the Lenovo ThinkStation PGX / DGX Spark (NVIDIA GB10): zero compaction freezes, real GPU silicon physics live while you build.**
+
+**[Website (ishtihoss.github.io/porkipi)](https://ishtihoss.github.io/porkipi/)** · **[GB10 Quickstart](docs/GB10-QUICKSTART.md)** · **[Working Papers](https://ishti.dev/papers/zero-pause-kv-fork-compaction/)** · **[Releases](https://github.com/ishtihoss/porkipi/releases)**
 
 [![CI](https://github.com/ishtihoss/porkipi/actions/workflows/ci.yml/badge.svg)](https://github.com/ishtihoss/porkipi/actions/workflows/ci.yml)
 [![CodeQL](https://github.com/ishtihoss/porkipi/actions/workflows/codeql.yml/badge.svg)](https://github.com/ishtihoss/porkipi/actions/workflows/codeql.yml)

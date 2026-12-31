@@ -46,9 +46,13 @@ jobs:
       - name: Build workspace & bundle
         run: npm run build
 
+      - name: Run pi-ai retry tests
+        working-directory: packages/ai
+        run: npx vitest run test/provider-retry.test.ts test/retry.test.ts
+
       - name: Run PorkiPi test suite
         working-directory: packages/coding-agent
-        run: npx vitest run test/porkipi.test.ts test/porkipi-extension.test.ts test/interactive-mode-compaction.test.ts
+        run: npx vitest run test/porkipi.test.ts test/porkipi-extension.test.ts test/goal-mode.test.ts test/agent-session-retry.test.ts test/interactive-mode-compaction.test.ts
 
       - name: Package bundle tarball
         run: |

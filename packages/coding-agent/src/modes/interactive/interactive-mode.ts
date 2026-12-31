@@ -609,8 +609,9 @@ export class InteractiveMode {
 	private keybindings: KeybindingsManager;
 	private version: string;
 	private isInitialized = false;
-	private onInputCallback?: (text: string) => void;
-	private pendingUserInputs: string[] = [];
+	private onInputCallback?: (input: { text: string; forcePush?: boolean }) => void;
+	private pendingUserInputs: Array<{ text: string; forcePush?: boolean }> = [];
+	private nextSubmitIsForcePush = false;
 	private activeStatusIndicator: StatusIndicator | undefined = undefined;
 	private activeWorkingIndicatorEmbedded = false;
 	private readonly idleStatus = new IdleStatus();
@@ -1422,9 +1423,9 @@ export class InteractiveMode {
 
 		// Main interactive loop
 		while (true) {
-			const userInput = await this.getUserInput();
+			const { text: userInput, forcePush } = await this.getNextUserInput();
 			try {
-				await this.session.prompt(userInput);
+				await this.session.prompt(userInput, forcePush ? { forcePush: true } : undefined);
 			} catch (error: unknown) {
 				const errorMessage = error instanceof Error ? error.message : "Unknown error occurred";
 				this.showError(errorMessage);
@@ -2546,6 +2547,7 @@ export class InteractiveMode {
 			abortBackgroundCompaction: (reason) => this.session.abortBackgroundCompaction(reason),
 			prewarmLivePrefix: (options) => this.session.prewarmLivePrefix(options),
 			getStagedCompactionStatus: () => this.session.getStagedCompactionStatus(),
+			setRetryPolicyOverride: (override) => this.session.setRetryPolicyOverride(override),
 			getSystemPrompt: () => this.session.systemPrompt,
 		});
 
@@ -3472,6 +3474,8 @@ export class InteractiveMode {
 
 	private setupEditorSubmitHandler(): void {
 		this.defaultEditor.onSubmit = async (text: string) => {
+			const forcePush = this.nextSubmitIsForcePush;
+			this.nextSubmitIsForcePush = false;
 			text = text.trim();
 			if (!text) return;
 
@@ -3682,7 +3686,7 @@ export class InteractiveMode {
 			if (this.session.isStreaming) {
 				this.editor.addToHistory?.(text);
 				this.editor.setText("");
-				await this.session.prompt(text, { streamingBehavior: "steer" });
+				await this.session.prompt(text, { streamingBehavior: "steer", ...(forcePush ? { forcePush: true } : {}) });
 				this.updatePendingMessagesDisplay();
 				this.ui.requestRender();
 				return;
@@ -3692,10 +3696,11 @@ export class InteractiveMode {
 			// First, move any pending bash components to chat
 			this.flushPendingBashComponents();
 
+			const queued = forcePush ? { text, forcePush: true } : { text };
 			if (this.onInputCallback) {
-				this.onInputCallback(text);
+				this.onInputCallback(queued);
 			} else {
-				this.pendingUserInputs.push(text);
+				this.pendingUserInputs.push(queued);
 			}
 			this.editor.addToHistory?.(text);
 		};
@@ -4621,15 +4626,19 @@ export class InteractiveMode {
 	}
 
 	async getUserInput(): Promise<string> {
+		return (await this.getNextUserInput()).text;
+	}
+
+	private async getNextUserInput(): Promise<{ text: string; forcePush?: boolean }> {
 		const queuedInput = this.pendingUserInputs.shift();
 		if (queuedInput !== undefined) {
 			return queuedInput;
 		}
 
 		return new Promise((resolve) => {
-			this.onInputCallback = (text: string) => {
+			this.onInputCallback = (input) => {
 				this.onInputCallback = undefined;
-				resolve(text);
+				resolve(input);
 			};
 		});
 	}
@@ -4943,24 +4952,36 @@ export class InteractiveMode {
 
 			if (!combined) return;
 
-			const wasBusy = this.session.isCompacting || this.session.isStreaming || this.session.isBashRunning;
-			if (this.session.isCompacting) {
-				this.session.abortCompaction();
-			}
+			const wasBusy =
+				this.session.isCompacting ||
+				this.session.isStreaming ||
+				this.session.isBashRunning ||
+				this.session.isRetrying;
 			if (this.session.isBashRunning) {
 				this.session.abortBash();
 			}
-			if (this.session.isStreaming) {
-				this.showStatus("⚡ Force-pushing — aborting current turn...");
+			if (this.session.isStreaming || this.session.isCompacting) {
+				this.showStatus(
+					this.session.isCompacting
+						? "Force-pushing - aborting compaction..."
+						: "Force-pushing - aborting current turn...",
+				);
 				await this.session.abort();
+			} else if (this.session.isRetrying) {
+				this.session.abortRetry();
 			}
 
 			if (this.editor.onSubmit) {
 				if (wasBusy) {
-					this.showStatus("⚡ Force-pushed message");
+					this.showStatus("Force-pushed message");
 				}
 				submitted = true;
-				this.editor.onSubmit(combined);
+				this.nextSubmitIsForcePush = true;
+				try {
+					this.editor.onSubmit(combined);
+				} finally {
+					this.nextSubmitIsForcePush = false;
+				}
 			} else {
 				this.editor.setText(combined);
 				submitted = true;
@@ -7463,6 +7484,7 @@ export class InteractiveMode {
 | \`/effort\` (\`/thinking\`) | Select or set reasoning effort (\`off\`, \`low\`, \`med\`, \`high\`, \`xhigh\`) |
 | \`@low\` / \`@med\` / \`@high\` / \`@xhigh\` | Override reasoning effort for a single turn |
 | \`/porkipi\` | Configure PorkiPi HUD, learning trace, ticker, watchdog, and tool trim |
+| \`/goal\` | Start, inspect, resume, pause, or stop long-running autonomous goal loops |
 | \`/explain\` (\`/xray\`, \`/learn\`) | Interactive LLM X-Ray: explains your live KV cache, prefill, decode & DFlash metrics |
 | \`/worklog\` (\`/timeline\`) | Chronological timestamped feed of every live LLM phase, GPU metric & micro-lesson |
 | \`/prune\` | Inspect context token weight per turn and rewind cleanly |

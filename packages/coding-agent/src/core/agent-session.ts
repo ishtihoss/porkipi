@@ -124,6 +124,7 @@ import {
 	type SessionBoundaryDraft,
 	type SessionCompactFailedEvent,
 	type SessionCompactProgressEvent,
+	type SessionRetryPolicyOverride,
 	type SessionStartEvent,
 	type ShutdownHandler,
 	type ToolDefinition,
@@ -333,6 +334,8 @@ export interface AgentSessionConfig {
 	baseToolsOverride?: Record<string, AgentTool>;
 	/** Mutable ref used by Agent to access the current ExtensionRunner */
 	extensionRunnerRef?: { current?: ExtensionRunner };
+	/** Mutable ref used by SDK request builder to read runtime retry policy floors (e.g. Goal Mode). */
+	retryPolicyOverrideRef?: { current?: SessionRetryPolicyOverride };
 	/** Session start event metadata emitted when extensions bind to this runtime. */
 	sessionStartEvent?: SessionStartEvent;
 }
@@ -359,6 +362,8 @@ export interface PromptOptions {
 	streamingBehavior?: "steer" | "followUp";
 	/** Source of input for extension input event handlers. Defaults to "interactive". */
 	source?: InputSource;
+	/** Whether this input was submitted via Option+M / Alt+M force-push. */
+	forcePush?: boolean;
 	/** Internal hook used by RPC mode to observe how an accepted prompt was dispatched. Not called if the prompt is rejected. */
 	preflightResult?: (disposition: PromptDisposition) => void;
 }
@@ -537,6 +542,8 @@ export class AgentSession {
 	private _baseToolDefinitions: Map<string, ToolDefinition> = new Map();
 	private _cwd: string;
 	private _extensionRunnerRef?: { current?: ExtensionRunner };
+	private _retryPolicyOverrideRef?: { current?: SessionRetryPolicyOverride };
+	private _retryPolicyOverride: SessionRetryPolicyOverride | undefined;
 	private _initialActiveToolNames?: string[];
 	/**
 	 * Tools of the restored or reloaded loadout that are not registered yet, such as tools of MCP
@@ -599,6 +606,7 @@ export class AgentSession {
 			this._cacheWarmer.onWarmed = (entry) => this._emit({ type: "entry_appended", entry });
 		}
 		this._extensionRunnerRef = config.extensionRunnerRef;
+		this._retryPolicyOverrideRef = config.retryPolicyOverrideRef;
 		this._initialActiveToolNames = config.initialActiveToolNames;
 		this._usesDefaultTools = config.usesDefaultTools ?? false;
 		this._defaultToolModifiers = config.defaultToolModifiers ?? [];
@@ -1374,7 +1382,7 @@ export class AgentSession {
 
 	private _willRetryAfterAgentEnd(event: Extract<AgentEvent, { type: "agent_end" }>): boolean {
 		if (this._agentRunAbortRequested) return false;
-		const settings = this.settingsManager.getRetrySettings();
+		const settings = this.getEffectiveRetrySettings();
 		if (!settings.enabled || this._retryAttempt >= settings.maxRetries) {
 			return false;
 		}
@@ -2263,12 +2271,13 @@ export class AgentSession {
 		images: ImageContent[] | undefined,
 		source: InputSource,
 		streamingBehavior?: "steer" | "followUp",
+		forcePush?: boolean,
 	): Promise<{ text: string; images: ImageContent[] | undefined } | undefined> {
 		if (!this._extensionRunner.hasHandlers("input")) {
 			return { text, images };
 		}
 
-		const inputResult = await this._extensionRunner.emitInput(text, images, source, streamingBehavior);
+		const inputResult = await this._extensionRunner.emitInput(text, images, source, streamingBehavior, forcePush);
 		if (inputResult.action === "handled") {
 			return undefined;
 		}
@@ -2381,6 +2390,7 @@ export class AgentSession {
 			options?.images,
 			options?.source ?? "interactive",
 			this.isStreaming ? options?.streamingBehavior : undefined,
+			options?.forcePush,
 		);
 		if (!processedInput) {
 			preflightResult?.("handled");
@@ -3792,7 +3802,7 @@ export class AgentSession {
 			request.thinkingLevel,
 			streamFnToUse,
 			request.env,
-			this.settingsManager.getRetrySettings(),
+			this.getEffectiveRetrySettings(),
 			this._summarizationRetryCallbacks({ source: "compaction", reason }),
 			undefined, // sessionId
 			this.thinkingLevel,
@@ -4608,6 +4618,7 @@ export class AgentSession {
 				abortBackgroundCompaction: (reason) => this.abortBackgroundCompaction(reason),
 				prewarmLivePrefix: (options) => this.prewarmLivePrefix(options),
 				getStagedCompactionStatus: () => this.getStagedCompactionStatus(),
+				setRetryPolicyOverride: (override) => this.setRetryPolicyOverride(override),
 				getSystemPrompt: () => this.systemPrompt,
 				getSystemPromptOptions: () => this._currentBaseSystemPromptOptions(),
 				executeTool: (callerId, name, args, options) => this._executeNestedToolCall(callerId, name, args, options),
@@ -4906,11 +4917,50 @@ export class AgentSession {
 	}
 
 	/**
+	 * Raise runtime retry policy floors (used by Goal Mode) without modifying persisted settings.
+	 */
+	setRetryPolicyOverride(override: SessionRetryPolicyOverride | undefined): void {
+		this._retryPolicyOverride = override;
+		if (this._retryPolicyOverrideRef) {
+			this._retryPolicyOverrideRef.current = override;
+		}
+		const baseProviderDelay = this.settingsManager.getProviderRetrySettings().maxRetryDelayMs;
+		this.agent.maxRetryDelayMs =
+			override?.providerMaxRetryDelayMs !== undefined
+				? baseProviderDelay === 0 || override.providerMaxRetryDelayMs === 0
+					? 0
+					: Math.max(baseProviderDelay, override.providerMaxRetryDelayMs)
+				: baseProviderDelay;
+	}
+
+	/** Effective agent-session retry policy with any active runtime floor applied. */
+	getEffectiveRetrySettings(): {
+		enabled: boolean;
+		maxRetries: number;
+		baseDelayMs: number;
+		maxAgentDelayMs: number;
+	} {
+		const base = this.settingsManager.getRetrySettings();
+		const override = this._retryPolicyOverride;
+		if (!override) return base;
+		return {
+			enabled: true,
+			maxRetries:
+				override.maxRetries !== undefined ? Math.max(base.maxRetries, override.maxRetries) : base.maxRetries,
+			baseDelayMs: base.baseDelayMs,
+			maxAgentDelayMs:
+				override.maxAgentDelayMs !== undefined
+					? Math.max(base.maxAgentDelayMs, override.maxAgentDelayMs)
+					: base.maxAgentDelayMs,
+		};
+	}
+
+	/**
 	 * Prepare a retryable error for continuation with exponential backoff.
 	 * @returns true if the caller should continue the agent, false otherwise
 	 */
 	private async _prepareRetry(message: AssistantMessage): Promise<boolean> {
-		const settings = this.settingsManager.getRetrySettings();
+		const settings = this.getEffectiveRetrySettings();
 		if (!settings.enabled) {
 			return false;
 		}
@@ -5219,7 +5269,7 @@ export class AgentSession {
 					replaceInstructions,
 					reserveTokens: branchSummarySettings.reserveTokens,
 					streamFn: this.agent.streamFunction,
-					retry: this.settingsManager.getRetrySettings(),
+					retry: this.getEffectiveRetrySettings(),
 					callbacks: this._summarizationRetryCallbacks({ source: "branchSummary" }),
 				});
 				if (result.aborted) {
@@ -5472,7 +5522,7 @@ export class AgentSession {
 			hint: options.hint,
 			signal: options.signal,
 			streamFn: this.agent.streamFunction,
-			retry: this.settingsManager.getRetrySettings(),
+			retry: this.getEffectiveRetrySettings(),
 			sessionId: this.sessionId,
 		});
 	}

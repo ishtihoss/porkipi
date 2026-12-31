@@ -1,6 +1,6 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 import type { ProviderResponse } from "../src/types.ts";
-import { retryProviderRequest } from "../src/utils/provider-retry.ts";
+import { isRetryableNetworkError, retryProviderRequest } from "../src/utils/provider-retry.ts";
 
 function providerError(status: number | undefined, headers?: Record<string, string>): Error {
 	return Object.assign(new Error(`Provider error: ${status}`), {
@@ -158,5 +158,96 @@ describe("provider request error responses", () => {
 			},
 		);
 		expect(onErrorResponse).not.toHaveBeenCalled();
+	});
+});
+
+describe("bare transport/socket error retries", () => {
+	afterEach(() => {
+		vi.useRealTimers();
+	});
+
+	it("classifies bare socket, undici, and fetch errors as retryable while rejecting non-network errors", () => {
+		expect(isRetryableNetworkError(new Error("terminated: read ECONNRESET"))).toBe(true);
+		expect(isRetryableNetworkError(new TypeError("fetch failed"))).toBe(true);
+		const nestedCause = new TypeError("fetch failed", {
+			cause: Object.assign(new Error("socket closed"), { code: "ECONNRESET" }),
+		});
+		expect(isRetryableNetworkError(nestedCause)).toBe(true);
+		for (const code of [
+			"ECONNRESET",
+			"ECONNREFUSED",
+			"ETIMEDOUT",
+			"EPIPE",
+			"EAI_AGAIN",
+			"ENOTFOUND",
+			"ERR_SOCKET_CLOSED",
+			"UND_ERR_SOCKET",
+		]) {
+			expect(isRetryableNetworkError(Object.assign(new Error("socket failure"), { code }))).toBe(true);
+		}
+		expect(isRetryableNetworkError(new Error("ERR_SOCKET_CLOSED"))).toBe(true);
+		expect(isRetryableNetworkError(new SyntaxError("Unterminated string in JSON at position 42"))).toBe(false);
+		expect(isRetryableNetworkError(new Error("Invalid JSON schema"))).toBe(false);
+		const abortErr = new Error("Request aborted");
+		abortErr.name = "AbortError";
+		expect(isRetryableNetworkError(abortErr)).toBe(false);
+		expect(isRetryableNetworkError(new TypeError("fetch failed", { cause: abortErr }))).toBe(false);
+	});
+
+	it("uses the 30s backoff ceiling when maxRetryDelayMs is 0 (unlimited)", async () => {
+		vi.useFakeTimers();
+		const randomSpy = vi.spyOn(Math, "random").mockReturnValue(0);
+		try {
+			let calls = 0;
+			const request = vi.fn<() => Promise<string>>().mockImplementation(async () => {
+				calls++;
+				if (calls <= 6) {
+					throw new Error("terminated: read ECONNRESET");
+				}
+				return "ok";
+			});
+
+			const promise = retryProviderRequest(request, { maxRetries: 6, maxRetryDelayMs: 0 });
+			// Attempt delays for retryIndex 0..4: 0.5s, 1s, 2s, 4s, 8s (total 15.5s). RetryIndex 5 should wait 16s (> 8s cap).
+			await vi.advanceTimersByTimeAsync(15_500 + 8_500);
+			expect(calls).toBe(6);
+			await vi.advanceTimersByTimeAsync(8_000);
+			await expect(promise).resolves.toBe("ok");
+			expect(calls).toBe(7);
+		} finally {
+			randomSpy.mockRestore();
+		}
+	});
+
+	it("survives 5 consecutive bare ECONNRESET errors and completes on attempt 6", async () => {
+		vi.useFakeTimers();
+		const onErrorResponse = vi.fn();
+		let calls = 0;
+		const request = vi.fn<() => Promise<string>>().mockImplementation(async () => {
+			calls++;
+			if (calls <= 5) {
+				throw new Error("terminated: read ECONNRESET");
+			}
+			return "recovered";
+		});
+
+		const promise = retryProviderRequest(request, {
+			maxRetries: 8,
+			maxRetryDelayMs: 120_000,
+			onErrorResponse,
+		});
+		await vi.runAllTimersAsync();
+
+		await expect(promise).resolves.toBe("recovered");
+		expect(request).toHaveBeenCalledTimes(6);
+		expect(onErrorResponse).not.toHaveBeenCalled();
+	});
+
+	it("does not retry non-network bare errors", async () => {
+		const error = new Error("Invalid request payload");
+		const request = vi.fn<() => Promise<string>>().mockRejectedValue(error);
+
+		await expect(retryProviderRequest(request, { maxRetries: 8 })).rejects.toBe(error);
+		expect(request).toHaveBeenCalledTimes(1);
 	});
 });

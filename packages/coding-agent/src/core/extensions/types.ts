@@ -440,8 +440,18 @@ export interface ExtensionContext {
 	prewarmLivePrefix?(options?: LivePrewarmOptions): Promise<boolean>;
 	/** Inspect current background compaction staging status. */
 	getStagedCompactionStatus?(): StagedCompactionStatus;
+	/** Raise runtime retry floors for long-running sessions (e.g. Goal Mode), or pass undefined to clear. */
+	setRetryPolicyOverride?(override: SessionRetryPolicyOverride | undefined): void;
 	/** Get the current effective system prompt. */
 	getSystemPrompt(): string;
+}
+
+/** Runtime retry budget floors applied by extensions such as PorkiPi Goal Mode. */
+export interface SessionRetryPolicyOverride {
+	maxRetries?: number;
+	maxAgentDelayMs?: number;
+	providerMaxRetries?: number;
+	providerMaxRetryDelayMs?: number;
 }
 
 /** Options for {@link ExtensionToolContext.executeTool}. */
@@ -1310,6 +1320,8 @@ export interface InputEvent {
 	source: InputSource;
 	/** How the input will be delivered during streaming, or undefined when idle */
 	streamingBehavior?: "steer" | "followUp";
+	/** Whether this input was submitted via Option+M / Alt+M force-push. */
+	forcePush?: boolean;
 }
 
 /** Result from input event handler */
@@ -2375,6 +2387,7 @@ export interface ExtensionContextActions {
 	abortBackgroundCompaction?: (reason?: BackgroundStageAbortReason) => void;
 	prewarmLivePrefix?: (options?: LivePrewarmOptions) => Promise<boolean>;
 	getStagedCompactionStatus?: () => StagedCompactionStatus;
+	setRetryPolicyOverride?: (override: SessionRetryPolicyOverride | undefined) => void;
 	getSystemPrompt: () => string;
 	getSystemPromptOptions?: () => BuildSystemPromptOptions;
 	/** Backs `ExtensionToolContext.executeTool()`. Without it, nested calls fail. */

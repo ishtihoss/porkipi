@@ -105,10 +105,10 @@ const RETRYABLE_PROVIDER_ERROR_PATTERN = buildProviderErrorPattern([
 	// google-vertex. The reason is often empty (#10996).
 	"request to \\S+ failed, reason:",
 	"getaddrinfo",
-	// Bare Node socket error codes, e.g. "read ECONNRESET", "write EPIPE", or
+	// Bare Node/undici socket error codes, e.g. "read ECONNRESET", "write EPIPE", or
 	// "connect ETIMEDOUT 1.2.3.4:443" when a transport reports only the code (#12128).
 	// The codes must not be part of a longer identifier.
-	"(?<![a-z0-9_])(?:ECONNRESET|ECONNABORTED|ECONNREFUSED|ETIMEDOUT|EPIPE)(?![a-z0-9_])",
+	"(?<![a-z0-9_])(?:ECONNRESET|ECONNABORTED|ECONNREFUSED|ETIMEDOUT|EPIPE|ERR_SOCKET_CLOSED|UND_ERR_SOCKET|UND_ERR_CONNECT_TIMEOUT|UND_ERR_HEADERS_TIMEOUT|UND_ERR_BODY_TIMEOUT|UND_ERR_CLOSED)(?![a-z0-9_])",
 	"connection reset by peer",
 	"ENOTFOUND",
 	"EAI_AGAIN",

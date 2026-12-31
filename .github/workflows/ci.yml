@@ -44,7 +44,14 @@ jobs:
         run: npx tsc -p packages/coding-agent/tsconfig.build.json --noEmit
 
       - name: Biome lint & format check (PorkiPi)
-        run: npx biome check packages/coding-agent/src/extensions/porkipi packages/coding-agent/test/porkipi.test.ts packages/coding-agent/test/porkipi-extension.test.ts
+        run: >-
+          npx biome check
+          packages/ai/src/utils/provider-retry.ts
+          packages/ai/test/provider-retry.test.ts
+          packages/coding-agent/src/extensions/porkipi
+          packages/coding-agent/test/porkipi.test.ts
+          packages/coding-agent/test/porkipi-extension.test.ts
+          packages/coding-agent/test/goal-mode.test.ts
 
   build-and-test:
     name: Build & Test
@@ -65,12 +72,18 @@ jobs:
       - name: Build workspace & bundle
         run: npm run build
 
+      - name: Run pi-ai retry tests
+        working-directory: packages/ai
+        run: npx vitest run test/provider-retry.test.ts test/retry.test.ts
+
       - name: Run PorkiPi & Compaction tests
         working-directory: packages/coding-agent
         run: >-
           npx vitest run
           test/porkipi.test.ts
           test/porkipi-extension.test.ts
+          test/goal-mode.test.ts
+          test/agent-session-retry.test.ts
           test/compaction-serialization.test.ts
           test/interactive-mode-compaction.test.ts
           test/compaction.test.ts

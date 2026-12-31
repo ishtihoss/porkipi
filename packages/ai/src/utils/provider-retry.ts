@@ -2,6 +2,63 @@ import type { ProviderResponse } from "../types.ts";
 import { headersToRecord } from "./headers.ts";
 
 const DEFAULT_MAX_RETRY_DELAY_MS = 60_000;
+const MAX_TRANSIENT_CAUSE_DEPTH = 5;
+
+const RETRYABLE_NETWORK_ERROR_CODES = new Set([
+	"ECONNRESET",
+	"ECONNREFUSED",
+	"ECONNABORTED",
+	"ETIMEDOUT",
+	"EPIPE",
+	"EAI_AGAIN",
+	"ENOTFOUND",
+	"ERR_SOCKET_CLOSED",
+	"UND_ERR_SOCKET",
+	"UND_ERR_CONNECT_TIMEOUT",
+	"UND_ERR_HEADERS_TIMEOUT",
+	"UND_ERR_BODY_TIMEOUT",
+	"UND_ERR_CLOSED",
+]);
+
+const RETRYABLE_NETWORK_ERROR_PATTERN =
+	/\b(?:ECONNRESET|ECONNREFUSED|ECONNABORTED|ETIMEDOUT|EPIPE|EAI_AGAIN|ENOTFOUND|ERR_SOCKET_CLOSED|UND_ERR_(?:SOCKET|CONNECT_TIMEOUT|HEADERS_TIMEOUT|BODY_TIMEOUT|CLOSED)|terminated)\b|fetch failed|socket hang up|other side closed|connection reset|connection refused|connection closed|reset before headers/i;
+
+function isAbortError(error: unknown): boolean {
+	return error instanceof Error && error.name === "AbortError";
+}
+
+/**
+ * Detect bare Node/undici/fetch transport errors (e.g. `Error: terminated` with
+ * `cause.code === "ECONNRESET"` or `TypeError: fetch failed`) that carry no HTTP
+ * status or headers and therefore fail the SDK-shaped `isProviderError` check.
+ */
+export function isRetryableNetworkError(error: unknown): boolean {
+	const visited = new Set<unknown>();
+	let current: unknown = error;
+	let matched = false;
+	for (let depth = 0; depth <= MAX_TRANSIENT_CAUSE_DEPTH && current !== undefined && current !== null; depth++) {
+		if (visited.has(current)) break;
+		visited.add(current);
+		if (isAbortError(current)) return false;
+		if (typeof current === "object") {
+			if (
+				!matched &&
+				"code" in current &&
+				typeof current.code === "string" &&
+				RETRYABLE_NETWORK_ERROR_CODES.has(current.code)
+			) {
+				matched = true;
+			}
+			if (!matched && current instanceof Error && RETRYABLE_NETWORK_ERROR_PATTERN.test(current.message)) {
+				matched = true;
+			}
+			current = "cause" in current ? current.cause : undefined;
+		} else {
+			break;
+		}
+	}
+	return matched;
+}
 
 interface ProviderRetryOptions {
 	maxRetries?: number;
@@ -58,21 +115,29 @@ function validateServerRetryDelayMs(
 	return delayMs;
 }
 
-function getRetryDelayMs(error: ProviderError, retryIndex: number, maxRetryDelayMs: number | undefined): number {
-	const retryAfterMs = error.headers?.get("retry-after-ms");
-	if (retryAfterMs) {
-		const value = Number.parseFloat(retryAfterMs);
-		if (Number.isFinite(value)) return validateServerRetryDelayMs(value, maxRetryDelayMs, error.message);
+function getRetryDelayMs(error: unknown, retryIndex: number, maxRetryDelayMs: number | undefined): number {
+	if (isProviderError(error)) {
+		const retryAfterMs = error.headers?.get("retry-after-ms");
+		if (retryAfterMs) {
+			const value = Number.parseFloat(retryAfterMs);
+			if (Number.isFinite(value)) return validateServerRetryDelayMs(value, maxRetryDelayMs, error.message);
+		}
+
+		const retryAfter = error.headers?.get("retry-after");
+		if (retryAfter) {
+			const seconds = Number.parseFloat(retryAfter);
+			const delayMs = Number.isNaN(seconds) ? Date.parse(retryAfter) - Date.now() : seconds * 1000;
+			if (Number.isFinite(delayMs)) return validateServerRetryDelayMs(delayMs, maxRetryDelayMs, error.message);
+		}
 	}
 
-	const retryAfter = error.headers?.get("retry-after");
-	if (retryAfter) {
-		const seconds = Number.parseFloat(retryAfter);
-		const delayMs = Number.isNaN(seconds) ? Date.parse(retryAfter) - Date.now() : seconds * 1000;
-		if (Number.isFinite(delayMs)) return validateServerRetryDelayMs(delayMs, maxRetryDelayMs, error.message);
-	}
-
-	const exponentialDelay = Math.min(0.5 * 2 ** retryIndex, 8) * 1000;
+	const maxBackoffSeconds =
+		maxRetryDelayMs === 0
+			? 30
+			: maxRetryDelayMs !== undefined && maxRetryDelayMs > 0
+				? Math.min(maxRetryDelayMs / 1000, 30)
+				: 8;
+	const exponentialDelay = Math.min(0.5 * 2 ** retryIndex, Math.max(8, maxBackoffSeconds)) * 1000;
 	return exponentialDelay * (1 - Math.random() * 0.25);
 }
 
@@ -125,12 +190,14 @@ export async function retryProviderRequest<T>(
 			return await request();
 		} catch (error) {
 			if (options.signal?.aborted) throw createAbortError();
-			if (isProviderError(error) && error.status !== undefined) {
+			const providerErr = isProviderError(error);
+			if (providerErr && error.status !== undefined) {
 				const headers = error.headers ? headersToRecord(error.headers) : {};
 				await options.onErrorResponse?.({ status: error.status, headers });
 			}
-			if (retriesRemaining <= 0 || !isProviderError(error) || !isRetryableProviderError(error)) throw error;
-			if (error.status !== undefined && options.noRetryStatuses?.includes(error.status)) throw error;
+			const retryable = providerErr ? isRetryableProviderError(error) : isRetryableNetworkError(error);
+			if (retriesRemaining <= 0 || !retryable) throw error;
+			if (providerErr && error.status !== undefined && options.noRetryStatuses?.includes(error.status)) throw error;
 
 			const retryIndex = maxRetries - retriesRemaining;
 			retriesRemaining--;

@@ -7,7 +7,7 @@ import type { ThinkingLevel } from "@earendil-works/pi-agent-core";
 
 export type WatchdogMode = "warn" | "auto" | "off";
 
-export const PORKIPI_VERSION = "0.1.7";
+export const PORKIPI_VERSION = "0.1.8";
 export const PORKIPI_GITHUB_RELEASES_API = "https://api.github.com/repos/ishtihoss/porkipi/releases/latest";
 
 /**
@@ -596,6 +596,7 @@ export function inspectBashCommandMeta(command: string): BashCommandMeta {
 
 export interface DescendantProcessInfo {
 	leafName: string;
+	leafPid?: number;
 	totalCpuPct: number;
 	totalRssBytes: number;
 	processCount: number;
@@ -669,7 +670,7 @@ export function parsePsDescendants(psOutput: string, rootPid: number): Descendan
 	let totalRssKb = 0;
 	let count = 0;
 	let anyRunning = false;
-	let bestLeaf: { name: string; score: number } | undefined;
+	let bestLeaf: { name: string; pid: number; score: number } | undefined;
 
 	for (let i = 0; i < queue.length; i++) {
 		const { row, depth } = queue[i];
@@ -680,7 +681,7 @@ export function parsePsDescendants(psOutput: string, rootPid: number): Descendan
 		const isWrapper = WRAPPER_PROCESS_NAMES.has(row.name.toLowerCase());
 		const score = (isWrapper ? 0 : 1000) + depth * 10 + (row.cpu > 0 ? 50 : 0) + Math.min(20, row.rssKb / 10_000);
 		if (!bestLeaf || score > bestLeaf.score) {
-			bestLeaf = { name: row.name, score };
+			bestLeaf = { name: row.name, pid: row.pid, score };
 		}
 		for (const child of childrenByParent.get(row.pid) ?? []) {
 			if (!visited.has(child.pid)) {
@@ -692,6 +693,7 @@ export function parsePsDescendants(psOutput: string, rootPid: number): Descendan
 
 	return {
 		leafName: bestLeaf?.name ?? "process",
+		...(bestLeaf ? { leafPid: bestLeaf.pid } : {}),
 		totalCpuPct: totalCpu,
 		totalRssBytes: totalRssKb * 1024,
 		processCount: count,
@@ -2378,6 +2380,7 @@ export type WorklogKind =
 	| "COMPACT"
 	| "MODEL"
 	| "EFFORT"
+	| "GOAL"
 	| "ALERT";
 
 export interface WorklogEntry {

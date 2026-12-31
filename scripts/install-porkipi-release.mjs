@@ -31,7 +31,15 @@ const releaseCli = join(releaseDir, "cli.js");
 mkdirSync(releasesDir, { recursive: true });
 mkdirSync(dirname(binLink), { recursive: true });
 
-// 1. Rebuild pi-tui so bundled releases always pick up TUI changes, then compile coding-agent + static assets
+// 1. Rebuild pi-ai (offline, no network catalog fetch), pi-agent-core, and pi-tui so bundled releases always pick up transport/agent/TUI changes, then compile coding-agent + static assets
+execFileSync("npm", ["--prefix", join(repoRoot, "packages", "ai"), "run", "build:offline"], {
+	cwd: repoRoot,
+	stdio: "inherit",
+});
+execFileSync("npm", ["--prefix", join(repoRoot, "packages", "agent"), "run", "build"], {
+	cwd: repoRoot,
+	stdio: "inherit",
+});
 execFileSync("npm", ["--prefix", join(repoRoot, "packages", "tui"), "run", "build"], {
 	cwd: repoRoot,
 	stdio: "inherit",

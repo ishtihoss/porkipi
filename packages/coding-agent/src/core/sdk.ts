@@ -10,7 +10,13 @@ import { handleBillingResponse } from "./billing.ts";
 import { CacheWarmer } from "./cache-warmer.ts";
 import { getClientIdentity } from "./client-identity.ts";
 import { DEFAULT_THINKING_LEVEL } from "./defaults.ts";
-import type { ExtensionRunner, LoadExtensionsResult, SessionStartEvent, ToolDefinition } from "./extensions/index.ts";
+import type {
+	ExtensionRunner,
+	LoadExtensionsResult,
+	SessionRetryPolicyOverride,
+	SessionStartEvent,
+	ToolDefinition,
+} from "./extensions/index.ts";
 import { createToolNameMatcher } from "./mcp-servers.ts";
 import { convertToLlm } from "./messages.ts";
 import { findInitialModel } from "./model-resolver.ts";
@@ -322,6 +328,7 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 	};
 
 	const extensionRunnerRef: { current?: ExtensionRunner } = {};
+	const retryPolicyOverrideRef: { current?: SessionRetryPolicyOverride } = {};
 	const cacheWarmer = new CacheWarmer(
 		modelRuntime,
 		sessionManager,
@@ -330,6 +337,19 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 	);
 	const buildRequestOptions = (options: ModelsSimpleStreamOptions = {}): ModelsSimpleStreamOptions => {
 		const providerRetrySettings = settingsManager.getProviderRetrySettings();
+		const retryOverride = retryPolicyOverrideRef.current;
+		const baseMaxRetries = options.maxRetries ?? providerRetrySettings.maxRetries;
+		const effectiveMaxRetries =
+			retryOverride?.providerMaxRetries !== undefined
+				? Math.max(baseMaxRetries ?? 0, retryOverride.providerMaxRetries)
+				: baseMaxRetries;
+		const baseMaxRetryDelayMs = options.maxRetryDelayMs ?? providerRetrySettings.maxRetryDelayMs;
+		const effectiveMaxRetryDelayMs =
+			retryOverride?.providerMaxRetryDelayMs !== undefined
+				? baseMaxRetryDelayMs === 0 || retryOverride.providerMaxRetryDelayMs === 0
+					? 0
+					: Math.max(baseMaxRetryDelayMs, retryOverride.providerMaxRetryDelayMs)
+				: baseMaxRetryDelayMs;
 		const httpIdleTimeoutMs = settingsManager.getHttpIdleTimeoutMs();
 		const effectiveTimeoutMs = httpIdleTimeoutMs === 0 ? 2147483647 : httpIdleTimeoutMs;
 		const headerRunner = extensionRunnerRef.current;
@@ -337,8 +357,8 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 			...options,
 			timeoutMs: options.timeoutMs ?? providerRetrySettings.timeoutMs ?? effectiveTimeoutMs,
 			websocketConnectTimeoutMs: options.websocketConnectTimeoutMs ?? settingsManager.getWebSocketConnectTimeoutMs(),
-			maxRetries: options.maxRetries ?? providerRetrySettings.maxRetries,
-			maxRetryDelayMs: options.maxRetryDelayMs ?? providerRetrySettings.maxRetryDelayMs,
+			maxRetries: effectiveMaxRetries,
+			maxRetryDelayMs: effectiveMaxRetryDelayMs,
 			// Replaces the agent loop's default identity.
 			identity: getClientIdentity(),
 			transformHeaders: async (headers) =>
@@ -461,6 +481,7 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 		allowedToolNames,
 		excludedToolNames,
 		extensionRunnerRef,
+		retryPolicyOverrideRef,
 		sessionStartEvent: options.sessionStartEvent,
 	});
 

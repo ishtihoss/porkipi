@@ -81,6 +81,7 @@ import type {
 	SessionBeforeSwitchResult,
 	SessionBeforeTreeResult,
 	SessionBoundaryDraft,
+	SessionRetryPolicyOverride,
 	SessionShutdownEvent,
 	ToolCallEvent,
 	ToolCallEventResult,
@@ -393,6 +394,7 @@ export class ExtensionRunner {
 		staged: false,
 		inFlight: false,
 	});
+	private setRetryPolicyOverrideFn: (override: SessionRetryPolicyOverride | undefined) => void = () => {};
 	private getSystemPromptFn: () => string = () => "";
 	private getSystemPromptOptionsFn: () => BuildSystemPromptOptions = () =>
 		normalizeBuildSystemPromptOptions({ cwd: this.cwd });
@@ -477,6 +479,7 @@ export class ExtensionRunner {
 		this.prewarmLivePrefixFn = contextActions.prewarmLivePrefix ?? (async () => false);
 		this.getStagedCompactionStatusFn =
 			contextActions.getStagedCompactionStatus ?? (() => ({ staged: false, inFlight: false }));
+		this.setRetryPolicyOverrideFn = contextActions.setRetryPolicyOverride ?? (() => {});
 		this.getSystemPromptFn = contextActions.getSystemPrompt;
 		this.getSystemPromptOptionsFn =
 			contextActions.getSystemPromptOptions ?? (() => normalizeBuildSystemPromptOptions({ cwd: this.cwd }));
@@ -1011,6 +1014,14 @@ export class ExtensionRunner {
 					return { staged: false, inFlight: false };
 				}
 				return runner.getStagedCompactionStatusFn();
+			},
+			setRetryPolicyOverride: (override) => {
+				try {
+					runner.assertActive();
+				} catch {
+					return;
+				}
+				runner.setRetryPolicyOverrideFn(override);
 			},
 			getSystemPrompt: () => {
 				runner.assertActive();
@@ -1585,6 +1596,7 @@ export class ExtensionRunner {
 		images: ImageContent[] | undefined,
 		source: InputSource,
 		streamingBehavior?: "steer" | "followUp",
+		forcePush?: boolean,
 	): Promise<InputEventResult> {
 		const ctx = this.createContext();
 		let currentText = text;
@@ -1599,6 +1611,7 @@ export class ExtensionRunner {
 						images: currentImages,
 						source,
 						streamingBehavior,
+						...(forcePush ? { forcePush: true } : {}),
 					};
 					const result = (await handler(event, ctx)) as InputEventResult | undefined;
 					if (result?.action === "handled") return result;

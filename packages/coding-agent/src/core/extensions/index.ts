@@ -173,6 +173,7 @@ export type {
 	SessionCompactProgressEvent,
 	SessionEvent,
 	SessionInfoChangedEvent,
+	SessionRetryPolicyOverride,
 	SessionShutdownEvent,
 	// Events - Session
 	SessionStartEvent,

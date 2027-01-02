@@ -327,6 +327,25 @@ describe("PorkiPi extension synthetic-event harness (index.ts)", () => {
 		await h.emit("session_shutdown");
 	});
 
+	it("stages idle background compaction on agent_settled starting at 45% (catching 48% idle pauses before long autonomous runs)", async () => {
+		const h = createFakeExtensionHarness({ contextTokens: 126_661, contextWindow: 262_144 });
+		await h.emit("session_start");
+		await h.emit("message_end", {
+			message: {
+				role: "assistant",
+				stopReason: "stop",
+				content: [{ type: "text", text: "Ready for next batch." }],
+				usage: { input: 67, output: 565, cacheRead: 126_029, cacheWrite: 0 },
+			},
+		});
+		await h.emit("agent_settled");
+		await vi.advanceTimersByTimeAsync(400);
+		expect(h.stageBackgroundCompaction).not.toHaveBeenCalled();
+		await vi.advanceTimersByTimeAsync(100);
+		expect(h.stageBackgroundCompaction).toHaveBeenCalledTimes(1);
+		await h.emit("session_shutdown");
+	});
+
 	it("uses faster 1.2s debounce at >=55%, banks early text checkpoints with skipPrewarm in 20%..44% (>=36k tok), gives near-threshold tool_exit completion grace, and skips below 20% or on paid cloud models", async () => {
 		// Below 20% (17.2%): should NOT stage
 		const low = createFakeExtensionHarness({ contextTokens: 45_000, contextWindow: 262_144 });

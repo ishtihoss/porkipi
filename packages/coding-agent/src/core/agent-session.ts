@@ -90,6 +90,7 @@ import {
 	generateBranchSummary,
 	isLocalOpenAiSummarizationModel,
 	isPgxPrefixForkModel,
+	type PrefixForkFallbackKind,
 	prepareCompaction,
 	prepareCompactionForStaging,
 	resolveCompactionWithStage,
@@ -3315,6 +3316,7 @@ export class AgentSession {
 			const prewarmHeaders: Record<string, string> = {
 				...(request.headers ?? {}),
 				"X-PorkiPi-Prewarm": "1",
+				"X-PorkiPi-Background": "1",
 				"X-PorkiPi-Compaction-Fork": "1",
 				"X-PorkiPi-Session-Effort": resolveSessionEffortHeader(request.model, this.thinkingLevel),
 			};
@@ -3410,6 +3412,7 @@ export class AgentSession {
 			const prewarmHeaders: Record<string, string> = {
 				...(request.headers ?? {}),
 				"X-PorkiPi-Prewarm": "1",
+				"X-PorkiPi-Background": "1",
 				"X-PorkiPi-Compaction-Fork": "1",
 				"X-PorkiPi-Session-Effort": resolveSessionEffortHeader(request.model, this.thinkingLevel),
 			};
@@ -3523,9 +3526,11 @@ export class AgentSession {
 				plan.preparation.prefixForkMessages,
 				abortController.signal,
 			);
-			const alignedPreparation: CompactionPreparation = projectedFork
-				? { ...plan.preparation, prefixForkMessages: projectedFork }
-				: plan.preparation;
+			const alignedPreparation: CompactionPreparation = {
+				...plan.preparation,
+				...(projectedFork ? { prefixForkMessages: projectedFork } : {}),
+				prefixForkMode: "background",
+			};
 			const request = await this._getSummarizationRequestAuth(model, abortController.signal);
 			if (
 				abortController.signal.aborted ||
@@ -3684,7 +3689,10 @@ export class AgentSession {
 		const request = await this._getSummarizationRequestAuth(model, signal);
 		const hasProgressListeners = this._extensionRunner.hasHandlers("session_compact_progress");
 		const startedAt = Date.now();
+		const usesSinglePassFork =
+			isPgxPrefixForkModel(request.model) && (effectivePreparation.prefixForkMessages?.length ?? 0) > 0;
 		const totalPasses =
+			!usesSinglePassFork &&
 			effectivePreparation.isSplitTurn &&
 			effectivePreparation.turnPrefixMessages.length > 0 &&
 			effectivePreparation.messagesToSummarize.length > 0
@@ -3789,9 +3797,11 @@ export class AgentSession {
 		}
 
 		const projectedFork = await this._projectMessagesForLiveKv(effectivePreparation.prefixForkMessages, signal);
-		if (projectedFork) {
-			effectivePreparation = { ...effectivePreparation, prefixForkMessages: projectedFork };
-		}
+		effectivePreparation = {
+			...effectivePreparation,
+			...(projectedFork ? { prefixForkMessages: projectedFork } : {}),
+			prefixForkMode: "foreground",
+		};
 
 		const result = await compact(
 			effectivePreparation,
@@ -3916,6 +3926,7 @@ export class AgentSession {
 			let usage: Usage | undefined;
 			let details: unknown;
 			let stageResolution: CompactionStageResolutionKind;
+			let forkFallback: PrefixForkFallbackKind | undefined;
 			let prewarmedAtSwap = false;
 			let prewarmHeadMismatch = false;
 
@@ -3927,6 +3938,7 @@ export class AgentSession {
 				usage = extensionCompaction.usage;
 				details = extensionCompaction.details;
 				stageResolution = "extension";
+				forkFallback = extensionCompaction.forkFallback;
 			} else {
 				// Shared default summary generator, also used by automatic compaction.
 				const result = await this._runDefaultCompaction(
@@ -3942,6 +3954,7 @@ export class AgentSession {
 				usage = result.usage;
 				details = result.details;
 				stageResolution = result.stageResolution ?? "no_stage";
+				forkFallback = result.forkFallback;
 				prewarmedAtSwap = Boolean(result.prewarmedAtSwap);
 				prewarmHeadMismatch = Boolean(result.prewarmHeadMismatch);
 			}
@@ -3975,6 +3988,7 @@ export class AgentSession {
 					reason: "manual",
 					willRetry: false,
 					stageResolution,
+					...(forkFallback ? { forkFallback } : {}),
 					prewarmedAtSwap,
 					prewarmHeadMismatch,
 					prewarmScheduled: willSchedulePrewarm,
@@ -3989,6 +4003,7 @@ export class AgentSession {
 				usage,
 				details,
 				stageResolution,
+				...(forkFallback ? { forkFallback } : {}),
 				prewarmedAtSwap,
 				prewarmHeadMismatch,
 			};
@@ -4275,6 +4290,7 @@ export class AgentSession {
 			let usage: Usage | undefined;
 			let details: unknown;
 			let stageResolution: CompactionStageResolutionKind;
+			let forkFallback: PrefixForkFallbackKind | undefined;
 			let prewarmedAtSwap = false;
 			let prewarmHeadMismatch = false;
 
@@ -4286,6 +4302,7 @@ export class AgentSession {
 				usage = extensionCompaction.usage;
 				details = extensionCompaction.details;
 				stageResolution = "extension";
+				forkFallback = extensionCompaction.forkFallback;
 			} else {
 				// Shared default summary generator, also used by manual compaction.
 				const compactResult = await this._runDefaultCompaction(
@@ -4301,6 +4318,7 @@ export class AgentSession {
 				usage = compactResult.usage;
 				details = compactResult.details;
 				stageResolution = compactResult.stageResolution ?? "no_stage";
+				forkFallback = compactResult.forkFallback;
 				prewarmedAtSwap = Boolean(compactResult.prewarmedAtSwap);
 				prewarmHeadMismatch = Boolean(compactResult.prewarmHeadMismatch);
 			}
@@ -4334,6 +4352,7 @@ export class AgentSession {
 					reason,
 					willRetry,
 					stageResolution,
+					...(forkFallback ? { forkFallback } : {}),
 					prewarmedAtSwap,
 					prewarmHeadMismatch,
 					prewarmScheduled: willSchedulePrewarm,
@@ -4348,6 +4367,7 @@ export class AgentSession {
 				usage,
 				details,
 				stageResolution,
+				...(forkFallback ? { forkFallback } : {}),
 				prewarmedAtSwap,
 				prewarmHeadMismatch,
 			};

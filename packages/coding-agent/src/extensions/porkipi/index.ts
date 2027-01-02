@@ -89,6 +89,7 @@ import {
 	computeBackgroundStagePercent,
 	computeBpeStats,
 	computeCompactionProgress,
+	computeFastToolStagePercent,
 	computeKvMemoryStats,
 	computeRetrievalSyncDelta,
 	computeRooflineStats,
@@ -3371,6 +3372,7 @@ export default function porkipiExtension(pi: ExtensionAPI) {
 			tokensBefore > 0 ? Math.max(0, Math.round(((tokensBefore - tokensAfter) / tokensBefore) * 100)) : 0;
 		const durStr = durationMs !== undefined ? ` in ${formatDurationCompact(durationMs)}` : "";
 		const stageNote = event.stageResolution ? `, stage=${event.stageResolution}` : "";
+		const fallbackNote = event.forkFallback ? `, fork_fallback=${event.forkFallback}` : "";
 		const mismatchNote = event.prewarmHeadMismatch ? ", pw_head_mismatch" : "";
 		const willPrewarmIdle =
 			!event.prewarmedAtSwap &&
@@ -3385,7 +3387,7 @@ export default function porkipiExtension(pi: ExtensionAPI) {
 				: "next turn re-prefills compact prefix, then KV hits resume";
 		recordWorklog(
 			"COMPACT",
-			`[COMPACT] Condensed ${formatCompactCount(tokensBefore)} -> ~${formatCompactCount(tokensAfter)} tok (-${pctSaved}%${durStr}${stageNote}${mismatchNote}) - ${kvTailNote}`,
+			`[COMPACT] Condensed ${formatCompactCount(tokensBefore)} -> ~${formatCompactCount(tokensAfter)} tok (-${pctSaved}%${durStr}${stageNote}${fallbackNote}${mismatchNote}) - ${kvTailNote}`,
 		);
 		retryUnparkedPrewarmSource = willPrewarmIdle ? "post_compact" : undefined;
 		if (willPrewarmIdle) {
@@ -4088,11 +4090,11 @@ export default function porkipiExtension(pi: ExtensionAPI) {
 				if (bgStageDebounceTimer) {
 					clearTimeout(bgStageDebounceTimer);
 				}
-				const idleStagePct = computeBackgroundStagePercent(config.autoCompactPercent);
+				const fastToolStagePct = computeFastToolStagePercent(config.autoCompactPercent);
 				const toolStagePct = computeToolDowntimeStagePercent(config.autoCompactPercent);
 				const prewarmStagePct = computeToolPrewarmStagePercent(config.autoCompactPercent);
 				const pctNow = usage?.percent ?? (ctxWindow > 0 ? ((usage?.tokens ?? 0) / ctxWindow) * 100 : 0);
-				const debounceMs = pctNow >= idleStagePct ? 1200 : 6000;
+				const debounceMs = pctNow >= fastToolStagePct ? 1200 : 6000;
 				bgStageDebounceTimer = setTimeout(() => {
 					bgStageDebounceTimer = undefined;
 					if (

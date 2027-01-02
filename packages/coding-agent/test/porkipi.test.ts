@@ -16,6 +16,7 @@ import {
 	computeBackgroundStagePercent,
 	computeBpeStats,
 	computeCompactionProgress,
+	computeFastToolStagePercent,
 	computeKvMemoryStats,
 	computeRetrievalSyncDelta,
 	computeRooflineStats,
@@ -1025,10 +1026,12 @@ describe("PorkiPi PGX / Muse extension helpers", () => {
 		expect(KEYBINDINGS["app.system.applySession"].defaultKeys).toEqual(["ctrl+enter", "alt+enter"]);
 		expect(KEYBINDINGS["app.system.reset"].defaultKeys).toBe("ctrl+r");
 
-		// 55% idle background compaction staging threshold, 45% post-stage KV pre-warm band, & 20% (>=36k tok) tool-downtime threshold for 70% auto-compaction
-		expect(computeBackgroundStagePercent(70)).toBe(55);
+		// 45% idle background compaction staging & post-stage KV pre-warm band, 55% fast-tool debounce band, & 20% (>=36k tok) tool-downtime threshold for 70% auto-compaction
+		expect(computeBackgroundStagePercent(70)).toBe(45);
 		expect(computeBackgroundStagePercent(0)).toBe(0);
 		expect(computeBackgroundStagePercent(25)).toBe(15);
+		expect(computeFastToolStagePercent(70)).toBe(55);
+		expect(computeFastToolStagePercent(0)).toBe(0);
 		expect(computeToolPrewarmStagePercent(70)).toBe(45);
 		expect(computeToolPrewarmStagePercent(0)).toBe(0);
 		expect(computeToolDowntimeStagePercent(70)).toBe(20);
@@ -1096,8 +1099,8 @@ describe("PorkiPi PGX / Muse extension helpers", () => {
 		expect(
 			shouldTriggerBackgroundStage({
 				autoCompactPercent: 70,
-				contextPercent: 54.8,
-				contextTokens: 143_600,
+				contextPercent: 44.8,
+				contextTokens: 117_440,
 				contextWindow: 262_144,
 				sawCompletedAssistantTurn: true,
 				isIdle: true,
@@ -1108,8 +1111,8 @@ describe("PorkiPi PGX / Muse extension helpers", () => {
 		expect(
 			shouldTriggerBackgroundStage({
 				autoCompactPercent: 70,
-				contextPercent: 56.2,
-				contextTokens: 147_300,
+				contextPercent: 48.3,
+				contextTokens: 126_661,
 				contextWindow: 262_144,
 				sawCompletedAssistantTurn: true,
 				isIdle: true,

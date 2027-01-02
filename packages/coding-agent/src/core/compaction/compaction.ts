@@ -113,6 +113,12 @@ export type CompactionStageResolutionKind =
 	| "extension"
 	| "no_stage";
 
+/** Reason a PGX KV prefix-fork compaction fell back to pruned plain-text serialization. */
+export type PrefixForkFallbackKind = "ttft_timeout";
+
+/** Execution priority of a PGX KV prefix-fork compaction request. */
+export type PrefixForkMode = "foreground" | "background";
+
 export interface CompactionResult<T = unknown> {
 	summary: string;
 	firstKeptEntryId: string;
@@ -124,6 +130,8 @@ export interface CompactionResult<T = unknown> {
 	details?: T;
 	/** How background staged compaction resolved when this compaction ran. */
 	stageResolution?: CompactionStageResolutionKind;
+	/** Set when a PGX KV prefix-fork compaction timed out or missed and fell back to plain-text serialization. */
+	forkFallback?: PrefixForkFallbackKind;
 	/** True when an exact post-stage KV pre-warm was already parked in unified RAM at swap time. */
 	prewarmedAtSwap?: boolean;
 	/** True when a post-stage KV pre-warm completed earlier, but subsequent entries advanced the branch head before swap. */
@@ -367,10 +375,17 @@ export function estimateTokens(message: AgentMessage): number {
 	return 0;
 }
 
+function isCompletedAssistantMessage(message: AgentMessage): boolean {
+	if (message.role !== "assistant") return false;
+	const assistant = message as AssistantMessage;
+	return assistant.stopReason !== "aborted" && assistant.stopReason !== "error";
+}
+
 function isCutPointMessage(message: AgentMessage): boolean {
 	switch (message.role) {
-		case "user":
 		case "assistant":
+			return isCompletedAssistantMessage(message);
+		case "user":
 		case "bashExecution":
 		case "custom":
 		case "branchSummary":
@@ -675,7 +690,9 @@ export interface PrefixForkOptions {
 	includesPreviousSummary?: boolean;
 	/** Snippet identifying the first kept recent-tail message so the checkpoint focuses prior to it. */
 	recentBoundaryAnchor?: string;
-	/** Optional post-HTTP-200 TTFT ceiling override in milliseconds (defaults to `PGX_PREFIX_FORK_TTFT_TIMEOUT_MS`). */
+	/** Foreground uses full 4096-tok GPU prefill chunks + scaled TTFT ceiling; background sends `X-PorkiPi-Background: 1` (128-tok cancellable chunks). */
+	mode?: PrefixForkMode;
+	/** Optional post-HTTP-200 TTFT ceiling override in milliseconds (defaults to `computePrefixForkTtftTimeoutMs`). */
 	ttftTimeoutMs?: number;
 }
 
@@ -776,11 +793,72 @@ export async function generateSummary(
 	).text;
 }
 
-/** Post-HTTP-200 TTFT ceiling for large PGX prefix-fork compactions before falling back to pruned plain-text serialization. */
+/** Post-HTTP-200 TTFT ceiling for background PGX prefix-fork stages before falling back to pruned plain-text serialization. */
 export const PGX_PREFIX_FORK_TTFT_TIMEOUT_MS = 12_000;
+
+/** Base post-HTTP-200 TTFT ceiling for foreground PGX prefix-fork compactions (full 4096-token GPU prefill chunks). */
+export const PGX_FOREGROUND_PREFIX_FORK_TTFT_TIMEOUT_MS = 20_000;
+
+/** Maximum dynamic post-HTTP-200 TTFT ceiling when uncached tail messages follow the last completed assistant turn. */
+export const PGX_MAX_PREFIX_FORK_TTFT_TIMEOUT_MS = 30_000;
 
 /** Minimum estimated prefix tokens where a cold KV miss on raw multimodal history falls back to plain-text serialization. */
 export const PGX_PREFIX_FORK_FALLBACK_MIN_TOKENS = 48_000;
+
+/**
+ * Compute the post-HTTP-200 TTFT ceiling for a PGX prefix-fork compaction.
+ * Background stages keep a tight 12s ceiling so cold misses abort promptly, while foreground
+ * compactions use a 20s base plus conservative prefill allowance (~750 tok/s) for any uncached
+ * messages after the last completed assistant turn, capped at 30s.
+ */
+export function computePrefixForkTtftTimeoutMs(
+	messages: ReadonlyArray<AgentMessage>,
+	mode: PrefixForkMode = "foreground",
+): number {
+	let lastCompletedIdx = -1;
+	for (let i = messages.length - 1; i >= 0; i--) {
+		if (isCompletedAssistantMessage(messages[i])) {
+			lastCompletedIdx = i;
+			break;
+		}
+	}
+	let uncachedTailTokens = 0;
+	const tailStartIdx = lastCompletedIdx >= 0 ? lastCompletedIdx + 1 : 0;
+	for (let i = tailStartIdx; i < messages.length; i++) {
+		if (messages[i].role !== "system") {
+			uncachedTailTokens += estimateTokens(messages[i]);
+		}
+	}
+	const baseMs = mode === "background" ? PGX_PREFIX_FORK_TTFT_TIMEOUT_MS : PGX_FOREGROUND_PREFIX_FORK_TTFT_TIMEOUT_MS;
+	const tailAllowanceMs = uncachedTailTokens > 0 ? Math.ceil((uncachedTailTokens / 750) * 1000) : 0;
+	const maxMs = mode === "background" ? 18_000 : PGX_MAX_PREFIX_FORK_TTFT_TIMEOUT_MS;
+	return Math.min(maxMs, baseMs + tailAllowanceMs);
+}
+
+function hasUnresolvedToolCalls(messages: ReadonlyArray<AgentMessage>): boolean {
+	let pendingIds: Set<string> | undefined;
+	for (const msg of messages) {
+		if (msg.role === "assistant") {
+			if (pendingIds && pendingIds.size > 0) return true;
+			if (!isCompletedAssistantMessage(msg)) continue;
+			const assistant = msg as AssistantMessage;
+			const ids = assistant.content.filter((block) => block.type === "toolCall").map((block) => block.id);
+			pendingIds = ids.length > 0 ? new Set(ids) : undefined;
+		} else if (msg.role === "toolResult") {
+			pendingIds?.delete(msg.toolCallId);
+		} else if (msg.role === "user") {
+			if (pendingIds && pendingIds.size > 0) return true;
+			pendingIds = undefined;
+		}
+	}
+	return Boolean(pendingIds && pendingIds.size > 0);
+}
+
+/** Output token cap when a PGX prefix-fork compaction falls back to pruned plain-text serialization. */
+export const PGX_FALLBACK_SUMMARY_MAX_TOKENS = 2048;
+
+const CONCISE_CHECKPOINT_BUDGET_DIRECTIVE =
+	"Keep the entire checkpoint tight and high-signal (~180-320 words total across all sections; 1-3 crisp bullets per section, or '(none)' if empty - NEVER dump raw logs or exceed 550 words). Always preserve exact file:line locations, numeric/port/host/account/memory constraints, hex/error sentinels, confirmed root causes, and explicitly rejected designs.";
 
 /** Build the provider context for a standalone summary request. */
 function buildSummarizationContext(promptText: string): TranscriptContext {
@@ -801,10 +879,14 @@ function buildSerializedSummarizationContext(
 	currentMessages: AgentMessage[],
 	customInstructions: string | undefined,
 	previousSummary: string | undefined,
+	budgetDirective?: string,
 ): TranscriptContext {
 	let basePrompt = previousSummary ? UPDATE_SUMMARIZATION_PROMPT : SUMMARIZATION_PROMPT;
 	if (customInstructions) {
 		basePrompt = `${basePrompt}\n\nAdditional focus: ${customInstructions}`;
+	}
+	if (budgetDirective) {
+		basePrompt = `${basePrompt}\n\n${budgetDirective}`;
 	}
 	const llmMessages = convertToLlm(currentMessages);
 	const conversationText = serializeConversation(llmMessages);
@@ -834,7 +916,7 @@ export async function generateSummaryWithUsage(
 	callbacks?: RetryCallbacks,
 	sessionId?: string,
 	prefixFork?: PrefixForkOptions,
-): Promise<{ text: string; usage: Usage }> {
+): Promise<{ text: string; usage: Usage; forkFallback?: PrefixForkFallbackKind }> {
 	const canUsePrefixFork =
 		isPgxPrefixForkModel(model) &&
 		prefixFork !== undefined &&
@@ -854,12 +936,13 @@ export async function generateSummaryWithUsage(
 		if (prefixFork.recentBoundaryAnchor) {
 			forkInstructions += `\n\nRecent-tail cut boundary: messages starting from ${prefixFork.recentBoundaryAnchor} remain verbatim in context after compaction, so focus your checkpoint on the goals, constraints, findings, file:line paths, root causes, and completed work established up to that boundary without duplicating the verbatim recent tail.`;
 		}
+		if (hasUnresolvedToolCalls(prefixFork.messages)) {
+			forkInstructions += `\n\nNote: any trailing "No result provided" tool outputs immediately preceding this checkpoint request are synthetic placeholders for kept-tail tool calls whose real results remain verbatim after compaction. Ignore them and do not report them as errors or unresolved failures.`;
+		}
 		if (customInstructions) {
 			forkInstructions = `${forkInstructions}\n\nAdditional focus: ${customInstructions}`;
 		}
-		const conciseBudgetDirective =
-			"Keep the entire checkpoint tight and high-signal (~180-320 words total across all sections; 1-3 crisp bullets per section, or '(none)' if empty - NEVER dump raw logs or exceed 550 words). Always preserve exact file:line locations, numeric/port/host/account/memory constraints, hex/error sentinels, confirmed root causes, and explicitly rejected designs.";
-		const forkPromptText = `[COMPACTION CHECKPOINT REQUEST - DO NOT CONTINUE THE CONVERSATION OR CALL TOOLS]\n\n${SUMMARIZATION_SYSTEM_PROMPT}\n\n${forkInstructions}\n\n${conciseBudgetDirective}`;
+		const forkPromptText = `[COMPACTION CHECKPOINT REQUEST - DO NOT CONTINUE THE CONVERSATION OR CALL TOOLS]\n\n${SUMMARIZATION_SYSTEM_PROMPT}\n\n${forkInstructions}\n\n${CONCISE_CHECKPOINT_BUDGET_DIRECTIVE}`;
 		const prefixLlmMessages = convertToLlm(prefixFork.messages);
 		requestContext = normalizeContext({
 			messages: [
@@ -871,10 +954,12 @@ export async function generateSummaryWithUsage(
 				},
 			],
 		});
+		const forkMode: PrefixForkMode = prefixFork.mode ?? "foreground";
 		requestHeaders = {
 			...(headers ?? {}),
 			"X-PorkiPi-Compaction-Fork": "1",
 			"X-PorkiPi-Session-Effort": resolveSessionEffortHeader(model, prefixFork.sessionThinkingLevel),
+			...(forkMode === "background" ? { "X-PorkiPi-Background": "1" } : {}),
 		};
 		forceNoTools = true;
 	} else {
@@ -898,6 +983,7 @@ export async function generateSummaryWithUsage(
 	}
 
 	let response: AssistantMessage;
+	let forkFallback: PrefixForkFallbackKind | undefined;
 	let estimatedForkTokens = 0;
 	if (canUsePrefixFork && prefixFork) {
 		let charEstimatedTokens = 0;
@@ -915,7 +1001,11 @@ export async function generateSummaryWithUsage(
 			signal?.addEventListener("abort", onParentAbort, { once: true });
 		}
 		let forkTtftTimedOut = false;
-		const ttftTimeoutMs = Math.max(1, prefixFork.ttftTimeoutMs ?? PGX_PREFIX_FORK_TTFT_TIMEOUT_MS);
+		const forkMode: PrefixForkMode = prefixFork.mode ?? "foreground";
+		const ttftTimeoutMs = Math.max(
+			1,
+			prefixFork.ttftTimeoutMs ?? computePrefixForkTtftTimeoutMs(prefixFork.messages, forkMode),
+		);
 		let ttftTimer: ReturnType<typeof setTimeout> | undefined;
 		const clearTtftTimer = () => {
 			if (ttftTimer !== undefined) {
@@ -960,8 +1050,31 @@ export async function generateSummaryWithUsage(
 					}
 					clearTtftTimer();
 					guardedStream.end(await rawStream.result());
-				} catch {
+				} catch (err) {
 					clearTtftTimer();
+					const wasAborted = Boolean(forkAbort.signal.aborted || signal?.aborted);
+					guardedStream.push({
+						type: "error",
+						reason: wasAborted ? "aborted" : "error",
+						error: {
+							role: "assistant",
+							content: [],
+							api: streamModel.api,
+							provider: streamModel.provider,
+							model: streamModel.id,
+							usage: {
+								input: 0,
+								output: 0,
+								cacheRead: 0,
+								cacheWrite: 0,
+								totalTokens: 0,
+								cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
+							},
+							stopReason: wasAborted ? "aborted" : "error",
+							errorMessage: err instanceof Error ? err.message : String(err),
+							timestamp: Date.now(),
+						},
+					});
 				}
 			})();
 			return guardedStream;
@@ -985,20 +1098,25 @@ export async function generateSummaryWithUsage(
 			signal?.removeEventListener("abort", onParentAbort);
 		}
 		if (forkTtftTimedOut && !signal?.aborted) {
+			forkFallback = "ttft_timeout";
 			const fallbackContext = buildSerializedSummarizationContext(
 				currentMessages,
 				customInstructions,
 				previousSummary,
+				CONCISE_CHECKPOINT_BUDGET_DIRECTIVE,
 			);
+			const fallbackHeaders =
+				forkMode === "background" ? { ...(headers ?? {}), "X-PorkiPi-Background": "1" } : headers;
 			const fallbackOptions = createSummarizationOptions(
 				model,
 				apiKey,
-				headers,
+				fallbackHeaders,
 				env,
 				signal,
 				thinkingLevel,
 				sessionId,
 			);
+			fallbackOptions.maxTokens = PGX_FALLBACK_SUMMARY_MAX_TOKENS;
 			response = await completeSummarization(model, fallbackContext, fallbackOptions, streamFn, retry, callbacks);
 		} else if (forkResponse) {
 			response = forkResponse;
@@ -1019,7 +1137,11 @@ export async function generateSummaryWithUsage(
 
 	const textContent = contentText(response.content);
 
-	return { text: textContent, usage: response.usage };
+	return {
+		text: textContent,
+		usage: response.usage,
+		...(forkFallback ? { forkFallback } : {}),
+	};
 }
 
 // ============================================================================
@@ -1048,6 +1170,10 @@ export interface CompactionPreparation {
 	prefixIncludesPreviousSummary?: boolean;
 	/** Crisp snippet anchoring `firstKeptEntry` when `prefixForkMessages` spans the full live transcript. */
 	prefixRecentBoundaryAnchor?: string;
+	/** Foreground vs background execution priority for PGX prefix-fork compaction. */
+	prefixForkMode?: PrefixForkMode;
+	/** Optional post-HTTP-200 TTFT ceiling override in milliseconds for PGX prefix-fork compaction. */
+	prefixForkTtftTimeoutMs?: number;
 }
 
 function buildRecentBoundaryAnchor(projection: SessionProjection, cutEntryIndex: number): string | undefined {
@@ -1075,21 +1201,36 @@ function buildRecentBoundaryAnchor(projection: SessionProjection, cutEntryIndex:
 }
 
 /**
- * Build the full live projected transcript (`[System, ...allLiveMessages]`) for PGX KV-prefix-forked
- * compaction. Forking from the live transcript tail (`0..end`) instead of slicing `keepRecentTokens`
- * (~20k tokens) back guarantees a ~100% in-VRAM KV cache hit (`~0.2s` prefill) even after 40+ tool
- * turns or a disk `.mekv` reload where no intermediate `cutIndex` snapshot exists within the 2048-token
- * SWA ring rewind window.
+ * Build the live projected transcript (`[System, ...cachedLiveMessages]`) for PGX KV-prefix-forked
+ * compaction. Forking through the last completed assistant message (`0..lastCompletedAssistant`)
+ * instead of slicing `keepRecentTokens` (~20k tokens) back guarantees a ~100% zero-rewind in-VRAM KV
+ * cache hit (`~0.2s` prefill) even after 40+ tool turns or a disk `.mekv` reload where no intermediate
+ * `cutIndex` snapshot exists within the 2048-token SWA ring rewind window, while trimming trailing
+ * unprefilled tool results (e.g. returned right before `turn_end` auto-compact) inside the kept tail.
  */
-function buildPrefixForkMessages(projection: SessionProjection, _cutEntryIndex?: number): AgentMessage[] | undefined {
+function buildPrefixForkMessages(
+	projection: SessionProjection,
+	cutEntryIndex = projection.entries.length,
+): AgentMessage[] | undefined {
 	const currentSystem = getCurrentSystemMessage(projection.messages);
 	if (!currentSystem) return undefined;
-	const fullLive = projection.entries.flatMap((entry) => entry.messages);
-	if (fullLive.length === 0) return undefined;
-	if (getCurrentSystemMessage(fullLive) !== currentSystem) {
-		return [currentSystem, ...fullLive.filter((m) => m.role !== "system")];
+	let lastCompletedAssistantIndex = -1;
+	for (let i = projection.entries.length - 1; i >= 0; i--) {
+		if (projection.entries[i].messages.some(isCompletedAssistantMessage)) {
+			lastCompletedAssistantIndex = i;
+			break;
+		}
 	}
-	return fullLive;
+	const forkEndIndex =
+		lastCompletedAssistantIndex >= 0
+			? Math.min(projection.entries.length, Math.max(cutEntryIndex, lastCompletedAssistantIndex + 1))
+			: projection.entries.length;
+	const liveSlice = projection.entries.slice(0, forkEndIndex).flatMap((entry) => entry.messages);
+	if (liveSlice.length === 0) return undefined;
+	if (!getCurrentSystemMessage(liveSlice)) {
+		return [currentSystem, ...liveSlice];
+	}
+	return liveSlice;
 }
 
 function isProjectedTurnStart(entry: ProjectedSessionEntry): boolean {
@@ -1340,6 +1481,8 @@ export interface StagedCompactionCheckpoint {
 	tokensAtStage: number;
 	/** Provider usage of the background LLM call(s). */
 	usage?: Usage;
+	/** Set if background staging fell back from PGX KV prefix fork to plain-text serialization. */
+	forkFallback?: PrefixForkFallbackKind;
 	/** Timestamp when stage finished. */
 	createdAt: number;
 }
@@ -1392,6 +1535,7 @@ export function prepareCompactionForStaging(
 				extractFileOpsFromMessage(msg, wholeTurnFileOps);
 			}
 			const wholeTurnAnchor = buildRecentBoundaryAnchor(projection, historyEnd);
+			const wholeTurnForkMessages = buildPrefixForkMessages(projection, historyEnd);
 			return {
 				baseCompactionId: resolved.plan.baseCompactionId,
 				summarizedEntryIds: resolved.plan.summarizedEntryIds,
@@ -1401,7 +1545,8 @@ export function prepareCompactionForStaging(
 					turnPrefixMessages: [],
 					isSplitTurn: false,
 					fileOps: wholeTurnFileOps,
-					...(wholeTurnAnchor ? { prefixRecentBoundaryAnchor: wholeTurnAnchor } : {}),
+					prefixForkMessages: wholeTurnForkMessages,
+					prefixRecentBoundaryAnchor: wholeTurnAnchor,
 				},
 			};
 		}
@@ -1532,6 +1677,7 @@ export function resolveCompactionWithStage(
 				tokensBefore,
 				usage: staged.usage,
 				details: staged.details,
+				...(staged.forkFallback ? { forkFallback: staged.forkFallback } : {}),
 			},
 		};
 	}
@@ -1551,6 +1697,7 @@ export function resolveCompactionWithStage(
 						tokensBefore,
 						usage: staged.usage,
 						details: staged.details,
+						...(staged.forkFallback ? { forkFallback: staged.forkFallback } : {}),
 					},
 				};
 
@@ -1630,6 +1777,7 @@ export function buildStagedCompactionCheckpoint(
 		details,
 		tokensAtStage: plan.preparation.tokensBefore,
 		usage: result.usage,
+		...(result.forkFallback ? { forkFallback: result.forkFallback } : {}),
 		createdAt: Date.now(),
 	};
 }
@@ -1712,6 +1860,8 @@ export async function compact(
 		prefixForkMessages,
 		prefixIncludesPreviousSummary,
 		prefixRecentBoundaryAnchor,
+		prefixForkMode,
+		prefixForkTtftTimeoutMs,
 	} = preparation;
 
 	const prefixFork: PrefixForkOptions | undefined =
@@ -1721,6 +1871,8 @@ export async function compact(
 					sessionThinkingLevel,
 					includesPreviousSummary: prefixIncludesPreviousSummary,
 					recentBoundaryAnchor: prefixRecentBoundaryAnchor,
+					...(prefixForkMode ? { mode: prefixForkMode } : {}),
+					...(prefixForkTtftTimeoutMs !== undefined ? { ttftTimeoutMs: prefixForkTtftTimeoutMs } : {}),
 				}
 			: undefined;
 
@@ -1732,6 +1884,7 @@ export async function compact(
 	// Generate summaries and merge into one
 	let summary: string;
 	let summaryUsage: Usage;
+	let forkFallback: PrefixForkFallbackKind | undefined;
 
 	if (!useSinglePassPrefixFork && isSplitTurn && turnPrefixMessages.length > 0) {
 		let historyText = previousSummary ?? "No prior history.";
@@ -1756,6 +1909,7 @@ export async function compact(
 			);
 			historyText = historyResult.text;
 			historyUsage = historyResult.usage;
+			forkFallback = historyResult.forkFallback;
 		}
 		const turnPrefixResult = await generateTurnPrefixSummary(
 			turnPrefixMessages,
@@ -1775,9 +1929,15 @@ export async function compact(
 		summary = `${historyText}\n\n---\n\n**Turn Context (split turn):**\n\n${turnPrefixResult.text}`;
 		summaryUsage = historyUsage ? combineUsage(historyUsage, turnPrefixResult.usage) : turnPrefixResult.usage;
 	} else {
-		// Just generate history summary
+		// On single-pass prefix fork over a split turn, pass the full discarded range
+		// (`messagesToSummarize` + `turnPrefixMessages`) so a TTFT fallback to plain-text
+		// serialization never drops the split turn's prefix messages.
+		const singlePassMessages =
+			useSinglePassPrefixFork && isSplitTurn && turnPrefixMessages.length > 0
+				? [...messagesToSummarize, ...turnPrefixMessages]
+				: messagesToSummarize;
 		const result = await generateSummaryWithUsage(
-			messagesToSummarize,
+			singlePassMessages,
 			model,
 			undefined,
 			apiKey,
@@ -1795,6 +1955,7 @@ export async function compact(
 		);
 		summary = result.text;
 		summaryUsage = result.usage;
+		forkFallback = result.forkFallback;
 	}
 
 	// Compute file lists and append to summary
@@ -1811,6 +1972,7 @@ export async function compact(
 		tokensBefore,
 		usage: summaryUsage,
 		details: { readFiles, modifiedFiles } as CompactionDetails,
+		...(forkFallback ? { forkFallback } : {}),
 	};
 }
 

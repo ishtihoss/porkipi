@@ -123,9 +123,19 @@ export function shouldTriggerAutoCompact(input: AutoCompactCheckInput): boolean 
 
 /**
  * Compute the idle background pre-staging percentage for a given `autoCompactPercent`.
- * At the default 70% auto-compaction threshold, idle-prompt staging begins silently at 55%.
+ * At the default 70% auto-compaction threshold, idle-prompt staging begins silently at 45%
+ * (aligned with the post-stage NVFP4 RAM-branch pre-warm band).
  */
 export function computeBackgroundStagePercent(autoCompactPercent: number): number {
+	if (!Number.isFinite(autoCompactPercent) || autoCompactPercent <= 0) return 0;
+	return Math.max(15, Math.round(autoCompactPercent) - 25);
+}
+
+/**
+ * Compute the upper tool-downtime band (`autoCompactPercent - 15`, i.e. 55% at 70%) where
+ * local tool executions switch from the conservative 6s debounce to the fast 1.2s debounce.
+ */
+export function computeFastToolStagePercent(autoCompactPercent: number): number {
 	if (!Number.isFinite(autoCompactPercent) || autoCompactPercent <= 0) return 0;
 	return Math.max(15, Math.round(autoCompactPercent) - 15);
 }
@@ -155,13 +165,13 @@ export function computeToolPrewarmStagePercent(autoCompactPercent: number): numb
 
 export interface BackgroundStageCheckInput extends AutoCompactCheckInput {
 	stageInFlight?: boolean;
-	/** `"idle"` uses `autoCompactPercent - 15` (55% at 70%); `"tool"` uses `- 50` (20% at 70%, >= 36k tok) during idle GPU tool waits. */
+	/** `"idle"` uses `autoCompactPercent - 25` (45% at 70%); `"tool"` uses `- 50` (20% at 70%, >= 36k tok) during idle GPU tool waits. */
 	mode?: "idle" | "tool";
 }
 
 /**
  * Decide whether PorkiPi should silently pre-summarize older settled turns in the background
- * (e.g., between 55% and 70% while idle, or from 20% / >= 36k tok during long local tool waits)
+ * (e.g., between 45% and 70% while idle, or from 20% / >= 36k tok during long local tool waits)
  * so the 70% auto-compaction swaps in nearly instantly (`0ms`).
  */
 export function shouldTriggerBackgroundStage(input: BackgroundStageCheckInput): boolean {
@@ -2334,8 +2344,8 @@ export function buildExplainTabContent(
 		}
 		lines.push(
 			"",
-			"How Zero-Pause KV-Fork Compaction works (45% tool-downtime · 55% idle · 70% swap):",
-			"  1. Tool-downtime & idle staging: Starting at 45% during bash/tool runs (and 55% idle),",
+			"How Zero-Pause KV-Fork Compaction works (20% tool-downtime · 45% idle & pre-warm · 70% swap):",
+			"  1. Tool-downtime & idle staging: Starting at 20% during bash/tool runs (and 45% while idle),",
 			"     PorkiPi forks your live KV prefix with header-invariant suffix locking (99.8% KV reuse,",
 			`     0 <think>/tool leaks) while keeping your newest ~${formatCompactCount(keepTok)} tokens verbatim.`,
 			"  2. Dual-branch NVFP4 pre-warm: Parks the compacted branch beside your live session in",

@@ -1,8 +1,8 @@
-import { mkdirSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { Agent } from "@earendil-works/pi-agent-core";
-import type { AssistantMessage, Message, Model } from "@earendil-works/pi-ai";
+import { Agent, type StreamFn } from "@earendil-works/pi-agent-core";
+import type { Api, AssistantMessage, Context, Message, Model, SimpleStreamOptions } from "@earendil-works/pi-ai";
 import { createAssistantMessageEventStream } from "@earendil-works/pi-ai";
 import { describe, expect, it, vi } from "vitest";
 import { AgentSession } from "../src/core/agent-session.ts";
@@ -12,10 +12,14 @@ import {
 	buildStagedCompactionCheckpoint,
 	compact,
 	computeMaxInstantStagedDeltaTokens,
+	computePrefixForkTtftTimeoutMs,
 	DEFAULT_COMPACTION_SETTINGS,
 	generateSummaryWithUsage,
 	isLocalOpenAiSummarizationModel,
 	isPgxPrefixForkModel,
+	PGX_FALLBACK_SUMMARY_MAX_TOKENS,
+	PGX_FOREGROUND_PREFIX_FORK_TTFT_TIMEOUT_MS,
+	PGX_MAX_PREFIX_FORK_TTFT_TIMEOUT_MS,
 	PGX_PREFIX_FORK_TTFT_TIMEOUT_MS,
 	prepareCompaction,
 	prepareCompactionForStaging,
@@ -23,6 +27,7 @@ import {
 	resolveSessionEffortHeader,
 } from "../src/core/compaction/compaction.ts";
 import { serializeConversation, stripFormattedFileOperations } from "../src/core/compaction/utils.ts";
+import type { ExtensionAPI } from "../src/core/extensions/types.ts";
 import { SessionManager } from "../src/core/session-manager.ts";
 import { SettingsManager } from "../src/core/settings-manager.ts";
 import { SYSTEM_PROMPT_APPEND_FILE_HEADER } from "../src/extensions/porkipi/helpers.ts";
@@ -1567,6 +1572,7 @@ describe("Idle background compaction staging & instant swap", () => {
 		);
 
 		expect(summaryRes.text).toContain("Fast text-only fallback checkpoint");
+		expect(summaryRes.forkFallback).toBe("ttft_timeout");
 		expect(seenRequests).toHaveLength(2);
 		expect(seenRequests[0]).toEqual({ isFork: true, hasImage: true, aborted: true });
 		expect(seenRequests[1]).toEqual({ isFork: false, hasImage: false, aborted: false });
@@ -1649,5 +1655,365 @@ describe("Idle background compaction staging & instant swap", () => {
 
 		expect(wakeRes.text).toBe("## Goal\nWarm KV fork");
 		expect(wakeCallCount).toBe(1);
+	});
+
+	it("trims trailing unprefilled tool results and aborted assistant entries inside the kept tail from prefixForkMessages while preserving entries before cutIndex", () => {
+		const sm = SessionManager.inMemory();
+		sm.appendMessage({
+			role: "system",
+			content: "Live PorkiPi System Prompt",
+			timestamp: 900,
+		});
+		populateSession(sm, 6, 8000);
+
+		// Simulate turn_end auto-compact: last completed assistant emits 3 parallel tool calls,
+		// 3 large toolResults (~30k chars) return, and turn_end aborts before the next LLM turn.
+		sm.appendMessage({
+			role: "assistant",
+			content: [
+				{ type: "toolCall", id: "tc-s1", name: "brave_web_search", arguments: { query: "cbca s 263" } },
+				{
+					type: "toolCall",
+					id: "tc-s2",
+					name: "brave_web_search",
+					arguments: { query: "cbca director residency" },
+				},
+				{ type: "toolCall", id: "tc-s3", name: "brave_web_search", arguments: { query: "bc namex fee" } },
+			],
+			api: "openai-completions",
+			provider: "pgx",
+			model: pgxModel.id,
+			usage: { ...zeroUsage, cacheRead: 180_000, input: 40, output: 606, totalTokens: 180_646 },
+			stopReason: "toolUse",
+			timestamp: 9100,
+		});
+		for (const id of ["tc-s1", "tc-s2", "tc-s3"]) {
+			sm.appendMessage({
+				role: "toolResult",
+				toolCallId: id,
+				toolName: "brave_web_search",
+				// Exceed keepRecentTokens (3 x 32k chars = ~24k tok > 20k) so trailing aborted assistant
+				// would hijack firstKeptEntryId unless aborted/error assistants are excluded from cutPoints.
+				content: [{ type: "text", text: `UNPREFILLED_SEARCH_DUMP_${id}_${"x".repeat(32_000)}` }],
+				isError: false,
+				timestamp: 9101,
+			});
+		}
+		const abortedEntryId = sm.appendMessage({
+			role: "assistant",
+			content: [],
+			api: "openai-completions",
+			provider: "pgx",
+			model: pgxModel.id,
+			usage: { ...zeroUsage, input: 0, output: 0, totalTokens: 0 },
+			stopReason: "aborted",
+			errorMessage: "Operation aborted",
+			timestamp: 9102,
+		});
+
+		const prep = prepareCompaction(sm.getBranch(), { ...DEFAULT_COMPACTION_SETTINGS, keepRecentTokens: 20_000 });
+		expect(prep?.prefixForkMessages).toBeDefined();
+		expect(prep!.firstKeptEntryId).not.toBe(abortedEntryId);
+		const forkMsgs = prep!.prefixForkMessages!;
+		// Must end right at the last completed assistant (tc-s1..tc-s3) without any of the 3 unprefilled toolResults or aborted assistant
+		const lastForkMsg = forkMsgs[forkMsgs.length - 1];
+		expect(lastForkMsg.role).toBe("assistant");
+		expect(
+			forkMsgs.some(
+				(m) =>
+					m.role === "toolResult" &&
+					m.content.some((b) => b.type === "text" && b.text.includes("UNPREFILLED_SEARCH_DUMP_")),
+			),
+		).toBe(false);
+	});
+
+	it("preserves split-turn prefix messages, enforces 2048 fallback cap + concise directive, and logs fork_fallback=ttft_timeout on TTFT fallback", async () => {
+		const tempDir = join(tmpdir(), `pi-split-fallback-${Date.now()}`);
+		mkdirSync(tempDir, { recursive: true });
+		vi.stubEnv("PI_CODING_AGENT_DIR", tempDir);
+		try {
+			const sm = SessionManager.create(tempDir);
+			sm.appendMessage({
+				role: "system",
+				content: "Live PorkiPi System Prompt",
+				timestamp: 900,
+			});
+			// Older whole turns (>= 48k tokens total so TTFT fallback guard is active)
+			populateSession(sm, 4, 24_000);
+			// Giant multi-step turn that will be split mid-turn: early steps write Articles 2-5, late steps write Articles 6-10
+			sm.appendMessage({
+				role: "user",
+				content: [{ type: "text", text: "Write articles 2 through 10 sequentially" }],
+				timestamp: 5000,
+			});
+			for (let art = 2; art <= 10; art++) {
+				sm.appendMessage({
+					role: "assistant",
+					content: [
+						{
+							type: "toolCall",
+							id: `tc-art-${art}`,
+							name: "write",
+							arguments: {
+								path: `seo_automation/articles/0${art}.mdx`,
+								content: `ARTICLE_${art}_SENTINEL ${"w".repeat(14_000)}`,
+							},
+						},
+					],
+					api: "openai-completions",
+					provider: "pgx",
+					model: pgxModel.id,
+					usage: {
+						...zeroUsage,
+						cacheRead: 100_000 + art * 4000,
+						input: 40,
+						output: 1900,
+						totalTokens: 102_000 + art * 4000,
+					},
+					stopReason: "toolUse",
+					timestamp: 5000 + art * 2,
+				});
+				sm.appendMessage({
+					role: "toolResult",
+					toolCallId: `tc-art-${art}`,
+					toolName: "write",
+					content: [{ type: "text", text: `Wrote seo_automation/articles/0${art}.mdx` }],
+					isError: false,
+					timestamp: 5001 + art * 2,
+				});
+			}
+
+			const settingsManager = SettingsManager.inMemory({
+				compaction: { enabled: false, reserveTokens: 16384, keepRecentTokens: 16_000 },
+			});
+			const prepCheck = prepareCompaction(sm.getBranch(), {
+				...DEFAULT_COMPACTION_SETTINGS,
+				keepRecentTokens: 16_000,
+			});
+			expect(prepCheck?.isSplitTurn).toBe(true);
+			expect(prepCheck!.turnPrefixMessages.length).toBeGreaterThan(0);
+
+			const authStorage = AuthStorage.create(join(tempDir, "auth.json"));
+			await authStorage.modify("pgx", async () => ({ type: "api_key", key: "test-key" }));
+			const modelRegistry = await createModelRegistry(authStorage, tempDir);
+			modelRegistry.registerProvider("pgx", {
+				baseUrl: pgxModel.baseUrl,
+				apiKey: "test-key",
+				api: "openai-completions",
+			});
+
+			let fallbackPromptText = "";
+			let fallbackMaxTokens: number | undefined;
+			const stalledStreamFn: StreamFn = (_model: Model<Api>, ctx: Context, opts?: SimpleStreamOptions) => {
+				const isFork = Boolean(opts?.headers?.["X-PorkiPi-Compaction-Fork"]);
+				const stream = createAssistantMessageEventStream();
+				if (isFork) {
+					queueMicrotask(() => {
+						stream.push({
+							type: "start",
+							partial: {
+								role: "assistant",
+								content: [],
+								api: "openai-completions",
+								provider: "pgx",
+								model: pgxModel.id,
+								usage: zeroUsage,
+								stopReason: "stop",
+								timestamp: Date.now(),
+							},
+						});
+						// Stalls after "start" with 0 tokens until the 50ms TTFT guard aborts the fork
+					});
+					opts?.signal?.addEventListener("abort", () => {
+						stream.push({
+							type: "error",
+							reason: "aborted",
+							error: {
+								role: "assistant",
+								content: [],
+								api: "openai-completions",
+								provider: "pgx",
+								model: pgxModel.id,
+								usage: zeroUsage,
+								stopReason: "aborted",
+								errorMessage: "Request was aborted",
+								timestamp: Date.now(),
+							},
+						});
+					});
+					return stream;
+				}
+				const lastUser = ctx.messages[ctx.messages.length - 1];
+				if (lastUser?.role === "user") {
+					if (typeof lastUser.content === "string") {
+						fallbackPromptText = lastUser.content;
+					} else {
+						const firstBlock = lastUser.content[0];
+						fallbackPromptText = firstBlock?.type === "text" ? firstBlock.text : "";
+					}
+				}
+				fallbackMaxTokens = opts?.maxTokens;
+				queueMicrotask(() => {
+					stream.push({
+						type: "done",
+						reason: "stop",
+						message: {
+							role: "assistant",
+							content: [{ type: "text", text: "## Goal\nFallback summary with split-turn articles" }],
+							api: "openai-completions",
+							provider: "pgx",
+							model: pgxModel.id,
+							usage: zeroUsage,
+							stopReason: "stop",
+							timestamp: Date.now(),
+						},
+					});
+				});
+				return stream;
+			};
+
+			let capturedCompactEventFallback: string | undefined;
+			const fastTimeoutExt = (pi: ExtensionAPI) => {
+				pi.on("session_before_compact", (ev) => {
+					ev.preparation.prefixForkTtftTimeoutMs = 50;
+				});
+				pi.on("session_compact", (ev) => {
+					capturedCompactEventFallback = ev.forkFallback;
+				});
+			};
+			const extensionsResult = await createTestExtensionsResult([porkipiExtension, fastTimeoutExt], tempDir);
+			const agent = new Agent({
+				streamFn: stalledStreamFn,
+				initialState: {
+					model: pgxModel,
+					thinkingLevel: "xhigh",
+					systemPrompt: "Live PorkiPi System Prompt",
+					tools: [],
+				},
+			});
+			const session = new AgentSession({
+				agent,
+				cwd: tempDir,
+				sessionManager: sm,
+				settingsManager,
+				modelRuntime: getModelRuntime(modelRegistry),
+				resourceLoader: createTestResourceLoader({ extensionsResult }),
+			});
+			await session.bindExtensions({});
+
+			const compactRes = await session.compact();
+
+			expect(compactRes.forkFallback).toBe("ttft_timeout");
+			expect(capturedCompactEventFallback).toBe("ttft_timeout");
+			expect(fallbackMaxTokens).toBe(PGX_FALLBACK_SUMMARY_MAX_TOKENS);
+			expect(fallbackPromptText).toContain("~180-320 words total");
+			// Crucial regression assertion: split-turn prefix messages (Articles 2-5) MUST be present in the fallback serialized prompt!
+			expect(fallbackPromptText).toContain("ARTICLE_2_SENTINEL");
+			expect(fallbackPromptText).toContain("ARTICLE_3_SENTINEL");
+			// And worklog recorded fork_fallback=ttft_timeout
+			const worklogRaw = readFileSync(join(tempDir, "porkipi-worklog", "current.jsonl"), "utf-8");
+			expect(worklogRaw).toContain("fork_fallback=ttft_timeout");
+
+			session.dispose();
+		} finally {
+			vi.unstubAllEnvs();
+			rmSync(tempDir, { recursive: true, force: true });
+		}
+	});
+
+	it("marks background stages and pre-warms with X-PorkiPi-Background: 1 while leaving foreground compact() unthrottled and scaling TTFT timeout", async () => {
+		const sm = SessionManager.inMemory();
+		sm.appendMessage({
+			role: "system",
+			content: "Live PorkiPi System Prompt",
+			timestamp: 900,
+		});
+		populateSession(sm, 6, 8000);
+		const cleanMsgs = sm.buildSessionProjection().messages;
+		expect(computePrefixForkTtftTimeoutMs(cleanMsgs, "background")).toBe(PGX_PREFIX_FORK_TTFT_TIMEOUT_MS);
+		expect(computePrefixForkTtftTimeoutMs(cleanMsgs, "foreground")).toBe(PGX_FOREGROUND_PREFIX_FORK_TTFT_TIMEOUT_MS);
+
+		const withUncachedTail = [
+			...cleanMsgs,
+			{
+				role: "user" as const,
+				content: [{ type: "text" as const, text: "u".repeat(40_000) }],
+				timestamp: 9999,
+			},
+		];
+		expect(computePrefixForkTtftTimeoutMs(withUncachedTail, "foreground")).toBe(PGX_MAX_PREFIX_FORK_TTFT_TIMEOUT_MS);
+
+		const tempDir = join(tmpdir(), `pi-fg-vs-bg-${Date.now()}`);
+		mkdirSync(tempDir, { recursive: true });
+		try {
+			const settingsManager = SettingsManager.inMemory({
+				compaction: { enabled: false, reserveTokens: 16384, keepRecentTokens: 8000 },
+			});
+			const authStorage = AuthStorage.create(join(tempDir, "auth.json"));
+			await authStorage.modify("pgx", async () => ({ type: "api_key", key: "test-key" }));
+			const modelRegistry = await createModelRegistry(authStorage, tempDir);
+
+			const seenHeaders: Array<{ fork?: string | null; bg?: string | null; prewarm?: string | null }> = [];
+			const streamFn: StreamFn = (_model: Model<Api>, _ctx: Context, opts?: SimpleStreamOptions) => {
+				seenHeaders.push({
+					fork: opts?.headers?.["X-PorkiPi-Compaction-Fork"],
+					bg: opts?.headers?.["X-PorkiPi-Background"],
+					prewarm: opts?.headers?.["X-PorkiPi-Prewarm"],
+				});
+				const stream = createAssistantMessageEventStream();
+				queueMicrotask(() => {
+					stream.push({
+						type: "done",
+						reason: "stop",
+						message: {
+							role: "assistant",
+							content: [{ type: "text", text: "## Goal\nSummary" }],
+							api: "openai-completions",
+							provider: "pgx",
+							model: pgxModel.id,
+							usage: zeroUsage,
+							stopReason: "stop",
+							timestamp: Date.now(),
+						},
+					});
+				});
+				return stream;
+			};
+
+			const agent = new Agent({
+				streamFn,
+				initialState: {
+					model: pgxModel,
+					thinkingLevel: "xhigh",
+					systemPrompt: "Live PorkiPi System Prompt",
+					tools: [],
+				},
+			});
+			const session = new AgentSession({
+				agent,
+				cwd: tempDir,
+				sessionManager: sm,
+				settingsManager,
+				modelRuntime: getModelRuntime(modelRegistry),
+				resourceLoader: createTestResourceLoader(),
+			});
+
+			// 1. Background stage + post-stage pre-warm both carry X-PorkiPi-Background: "1"
+			expect(await session.stageBackgroundCompaction({ allowDuringToolExecution: true })).toBe(true);
+			await new Promise((r) => setTimeout(r, 450));
+			expect(seenHeaders).toHaveLength(2);
+			expect(seenHeaders[0]).toEqual({ fork: "1", bg: "1", prewarm: undefined });
+			expect(seenHeaders[1]).toEqual({ fork: "1", bg: "1", prewarm: "1" });
+
+			// 2. Foreground compact() with no stage omits X-PorkiPi-Background so mengine uses full 4096-tok prefill chunks
+			session.clearStagedCompaction();
+			seenHeaders.length = 0;
+			await session.compact();
+			expect(seenHeaders[0]).toEqual({ fork: "1", bg: undefined, prewarm: undefined });
+
+			session.dispose();
+		} finally {
+			rmSync(tempDir, { recursive: true, force: true });
+		}
 	});
 });

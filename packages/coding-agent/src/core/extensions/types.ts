@@ -59,7 +59,12 @@ import type { Static, TSchema } from "typebox";
 import type { Theme } from "../../modes/interactive/theme/theme.ts";
 import type { BashResult } from "../bash-executor.ts";
 import type { CacheWarmingDecisionEvent, CacheWarmingDecisionEventResult } from "../cache-warmer.ts";
-import type { CompactionPreparation, CompactionResult, CompactionStageResolutionKind } from "../compaction/index.ts";
+import type {
+	CompactionPreparation,
+	CompactionResult,
+	CompactionStageResolutionKind,
+	PrefixForkFallbackKind,
+} from "../compaction/index.ts";
 import type { EventBus } from "../event-bus.ts";
 import type { ExecOptions, ExecResult } from "../exec.ts";
 import type { ReadonlyFooterDataProvider } from "../footer-data-provider.ts";
@@ -941,6 +946,8 @@ export interface SessionCompactEvent {
 	willRetry: boolean;
 	/** How background staged compaction resolved when this compaction ran. */
 	stageResolution?: CompactionStageResolutionKind;
+	/** Set when a PGX KV prefix-fork compaction timed out and fell back to plain-text serialization. */
+	forkFallback?: PrefixForkFallbackKind;
 	/** True when an exact post-stage KV pre-warm was already parked in unified RAM at swap time. */
 	prewarmedAtSwap?: boolean;
 	/** True when a post-stage KV pre-warm completed earlier, but subsequent entries advanced the branch head before swap. */

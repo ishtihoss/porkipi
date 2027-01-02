@@ -356,6 +356,7 @@ export type BackgroundStageAbortReason =
 	| "config_change"
 	| "shutdown"
 	| "branch_diverged"
+	| "remote_gpu_tool"
 	| "error";
 
 export type PrewarmTriggerSource = "post_stage" | "post_compact" | "session_resume";

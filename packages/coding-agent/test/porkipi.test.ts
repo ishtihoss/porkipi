@@ -347,7 +347,13 @@ describe("PorkiPi PGX / Muse extension helpers", () => {
 		expect(agyMeta.targetDir).toBe("/workspace/demo");
 		expect(agyMeta.summary).toContain("timeout 540 agy");
 		expect(inspectBashCommandMeta("npm test").bufferedByPipe).toBeUndefined();
+		expect(inspectBashCommandMeta("npm test").usesRemoteGpu).toBeUndefined();
 		expect(inspectBashCommandMeta("timeout 5m pytest").timeoutSec).toBe(300);
+		expect(inspectBashCommandMeta('pgx-imagegen "hero banner" --out ./hero.png').usesRemoteGpu).toBe(true);
+		expect(
+			inspectBashCommandMeta('node /Users/porkr/projects/pgx_workstation/tools/pgx-image/cli.mjs "cat"')
+				.usesRemoteGpu,
+		).toBe(true);
 
 		const psSample = [
 			" 98387 84677  0.4  85000 S+ porkipi",

@@ -329,6 +329,7 @@ interface ToolLiveState {
 	targetDir: string | undefined;
 	timeoutSec: number | undefined;
 	bufferedByPipe: string | undefined;
+	usesRemoteGpu?: boolean;
 	startedAt: number;
 	lastOutputAt: number | undefined;
 	outputBytes: number;
@@ -3994,6 +3995,7 @@ export default function porkipiExtension(pi: ExtensionAPI) {
 		let targetDir: string | undefined;
 		let timeoutSec: number | undefined;
 		let bufferedByPipe: string | undefined;
+		let usesRemoteGpu = false;
 		if (event.toolName === "bash" && typeof rawArgs.command === "string") {
 			const meta = inspectBashCommandMeta(rawArgs.command);
 			commandSummary = meta.summary;
@@ -4003,6 +4005,7 @@ export default function porkipiExtension(pi: ExtensionAPI) {
 					? Math.round(rawArgs.timeout)
 					: meta.timeoutSec;
 			bufferedByPipe = meta.bufferedByPipe;
+			usesRemoteGpu = Boolean(meta.usesRemoteGpu);
 		} else if (event.toolName === "web_fetch" && typeof rawArgs.url === "string") {
 			commandSummary = rawArgs.url;
 		} else if (typeof rawArgs.query === "string") {
@@ -4018,6 +4021,7 @@ export default function porkipiExtension(pi: ExtensionAPI) {
 			targetDir,
 			timeoutSec,
 			bufferedByPipe,
+			...(usesRemoteGpu ? { usesRemoteGpu: true } : {}),
 			startedAt: now,
 			lastOutputAt: undefined,
 			outputBytes: 0,
@@ -4059,7 +4063,13 @@ export default function porkipiExtension(pi: ExtensionAPI) {
 		// Starts rolling text checkpoints at 20% (>= 36k tok, 6s debounce), enables post-stage NVFP4
 		// RAM-branch pre-warming at >= 45%, uses a faster 1.2s debounce at >= 55%, and rolls forward
 		// automatically whenever delta exceeds 65% of the instant-swap cap so 70% is a 0ms swap.
+		const anyRemoteGpuToolActive = () => [...activeTools.values()].some((t) => t.usesRemoteGpu);
+		if (usesRemoteGpu) {
+			cancelBgStageTimer(ctx, "remote_gpu_tool");
+			flushStageAbortTelemetry(ctx, event.toolName);
+		}
 		if (
+			!anyRemoteGpuToolActive() &&
 			config.autoCompactPercent > 0 &&
 			ctx.stageBackgroundCompaction &&
 			(!ctx.model?.cost || (ctx.model.cost.input === 0 && ctx.model.cost.output === 0)) &&
@@ -4099,6 +4109,7 @@ export default function porkipiExtension(pi: ExtensionAPI) {
 					bgStageDebounceTimer = undefined;
 					if (
 						activeTools.size === 0 ||
+						anyRemoteGpuToolActive() ||
 						telemetry.phase !== "tool" ||
 						autoCompactInFlight ||
 						pendingMidTaskAutoCompact ||

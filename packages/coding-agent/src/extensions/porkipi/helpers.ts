@@ -570,11 +570,17 @@ export interface BashCommandMeta {
 	timeoutSec?: number;
 	bufferedByPipe?: string;
 	targetDir?: string;
+	/** True when the bash command invokes a workload on the remote PGX GPU (e.g. `pgx-imagegen`), so tool-downtime GPU compaction should defer. */
+	usesRemoteGpu?: boolean;
 }
+
+const REMOTE_GPU_TOOL_COMMAND_RE =
+	/(?:^|[;&|()\s"'/])(?:pgx-imagegen|cli\.mjs\b[^\n;|&]*--(?:out|prompt|ref|edit|aspect)|serve-comfy-img\.sh)\b|tools\/pgx-image\/cli\.mjs\b/;
 
 /**
  * Extract compact display metadata from a bash command: 1-line summary, explicit `timeout N` ceiling,
- * target directory (`cd <dir>` / `--add-dir <dir>`), and whether a trailing pipe buffers stdout.
+ * target directory (`cd <dir>` / `--add-dir <dir>`), whether a trailing pipe buffers stdout, and
+ * whether the command actively uses the remote PGX GPU.
  */
 export function inspectBashCommandMeta(command: string): BashCommandMeta {
 	const compact = command.replace(/\s+/g, " ").trim();
@@ -601,7 +607,8 @@ export function inspectBashCommandMeta(command: string): BashCommandMeta {
 		const candidate = (dm[1] ?? dm[2] ?? dm[3] ?? "").trim();
 		if (candidate && !candidate.startsWith("-")) targetDir = candidate;
 	}
-	return { summary, timeoutSec, bufferedByPipe, targetDir };
+	const usesRemoteGpu = REMOTE_GPU_TOOL_COMMAND_RE.test(compact) ? true : undefined;
+	return { summary, timeoutSec, bufferedByPipe, targetDir, ...(usesRemoteGpu ? { usesRemoteGpu } : {}) };
 }
 
 export interface DescendantProcessInfo {

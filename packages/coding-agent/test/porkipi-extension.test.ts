@@ -327,6 +327,22 @@ describe("PorkiPi extension synthetic-event harness (index.ts)", () => {
 		await h.emit("session_shutdown");
 	});
 
+	it("defers tool-downtime GPU compaction while pgx-imagegen is actively rendering on PGX", async () => {
+		const h = createFakeExtensionHarness({ contextTokens: 160_000, contextWindow: 262_144 });
+		await h.emit("session_start");
+		await h.emit("tool_execution_start", {
+			toolCallId: "tc-img-1",
+			toolName: "bash",
+			args: { command: 'pgx-imagegen "editorial diagram" --out ./hero.png' },
+		});
+
+		await vi.advanceTimersByTimeAsync(10_000);
+		expect(h.stageBackgroundCompaction).not.toHaveBeenCalled();
+
+		await h.emit("tool_execution_end", { toolCallId: "tc-img-1", toolName: "bash" });
+		await h.emit("session_shutdown");
+	});
+
 	it("stages idle background compaction on agent_settled starting at 45% (catching 48% idle pauses before long autonomous runs)", async () => {
 		const h = createFakeExtensionHarness({ contextTokens: 126_661, contextWindow: 262_144 });
 		await h.emit("session_start");
